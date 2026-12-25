@@ -55,6 +55,33 @@ const LINE_HEIGHTS: Array<{ value: number; label: string }> = [
 ];
 const THEME_ORDER: EpubTheme[] = ['claro', 'papel', 'sepia', 'cinza', 'escuro'];
 
+/**
+ * Corrida conhecida do epub.js: ao fechar o leitor, `Section.destroy()` zera `hooks`
+ * enquanto uma seção ainda pode estar carregando (troca de capítulo, ajuste de
+ * aparência ou pré-carregamento). Quando a carga pendente termina, o epub.js lança
+ * um TypeError sem consumidor. Durante alguns segundos após fechar um EPUB, tratamos
+ * apenas esse motivo específico para que não vire um erro não capturado; qualquer
+ * outra rejeição continua sendo reportada normalmente.
+ */
+let epubTeardownGuardUntil = 0;
+let epubTeardownGuardInstalled = false;
+const EPUB_TEARDOWN_REASON = /this\.hooks|reading ['"](content|hooks)['"]/i;
+
+function armEpubTeardownGuard() {
+  epubTeardownGuardUntil = Date.now() + 5000;
+  if (epubTeardownGuardInstalled || typeof window === 'undefined') return;
+  epubTeardownGuardInstalled = true;
+  window.addEventListener('unhandledrejection', (event) => {
+    if (Date.now() > epubTeardownGuardUntil) return;
+    const reason: unknown = event.reason;
+    const message =
+      reason && typeof reason === 'object' && 'message' in reason
+        ? String((reason as { message?: unknown }).message ?? '')
+        : '';
+    if (EPUB_TEARDOWN_REASON.test(message)) event.preventDefault();
+  });
+}
+
 function baseHref(value: string): string {
   let decoded = value.split('#')[0].split('?')[0];
   try {
@@ -447,6 +474,8 @@ export function EpubReader({ book, blob, onExit }: EpubReaderProps) {
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
       anchorTimerRef.current = null;
       resizeTimerRef.current = null;
+      // Arma antes de destruir: a rejeição pendente chega depois, de forma assíncrona.
+      armEpubTeardownGuard();
       try {
         rendition?.destroy();
       } catch {

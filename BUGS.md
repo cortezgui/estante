@@ -56,9 +56,28 @@ Registro dos defeitos reais observados durante o desenvolvimento, com causa e co
 
 ---
 
+## 9. Modo vertical dos quadrinhos pulava de página ao entrar
+- **Sintoma:** no teste E2E, depois de abrir o CBZ, avançar para a página 2, aumentar o zoom para 125% e tocar em "Vertical", o leitor mostrava "Página 9 de 10" por um instante e assentava na página 5. Ao voltar para o modo "Página", o progresso salvo era 50% (página 5) em vez de 25% (página 2).
+- **Causa:** os espaços do modo vertical não têm altura reservada enquanto a imagem não é decodificada (o `placeholder` mede 62vh e a imagem entra com `height: auto`). Logo ao entrar no modo vertical, as imagens vizinhas começam a carregar (lazy loading com `rootMargin` de 180%); nesse instante o espaço 0 podia estar com altura 0 (imagem já "pronta" mas ainda sem dimensões), então o `scrollToPage(1)` inicial calculou `top: 12px` em vez de ~530px. Quando as imagens carregaram, a altura da faixa mudou, o *scroll anchoring* do navegador deslocou a rolagem para ~2500–2950px e os eventos de `scroll` resultantes atualizaram a página atual para 9 e depois para 5.
+- **Correção:** ao entrar no modo vertical, o leitor fixa a página alvo (`anchorRef`) e a realinha com `scrollToPage` a cada mudança de tamanho da faixa (`ResizeObserver`) e por verificação curta até a imagem da página alvo carregar (limite de 5s). Enquanto a fixação está ativa, os eventos de rolagem não alteram a página atual; qualquer gesto do usuário (`touchstart`, `wheel`, `pointerdown` ou teclado) solta a fixação na hora e devolve o controle da rolagem.
+- **Arquivo:** `src/features/reader/ComicReader.tsx`.
+- **Verificação:** em WebKit, depois de entrar no modo vertical na página 2, a legenda permaneceu "Página 2 de 10" durante 2,4s, o espaço visível no ponto de foco era o índice 1 e a rolagem manual do usuário voltou a atualizar a página (foi para a 4). No E2E, alternar os modos, voltar ao modo página, recarregar e retomar passou a manter a página 2 em Chromium e WebKit.
+
+## 10. epub.js: `TypeError` não capturado ao fechar o leitor EPUB durante o carregamento de uma seção
+- **Sintoma:** no WebKit (Playwright), depois de fechar o leitor EPUB e abrir outro livro em seguida, o teste registrou `pageerror: TypeError: undefined is not an object (evaluating 'this.hooks.content')` (promessa rejeitada sem tratamento). O erro era intermitente e dependia do tempo.
+- **Causa:** `Section.destroy()` do epub.js (chamado por `book.destroy()` na limpeza do componente) define `this.hooks = undefined`. Se uma seção ainda estava carregando naquele momento (pré-carregamento da próxima seção ou re-render após ajuste de aparência), o `then` pendente de `Section.load` chama `this.hooks.content.trigger(...)` e rejeita uma promessa que a própria biblioteca não captura. O `try/catch` em volta de `destroy()` não alcança essa rejeição assíncrona.
+- **Correção:** a limpeza do `EpubReader` chama `armEpubTeardownGuard()`, que durante 5s após fechar um EPUB escuta `unhandledrejection` e chama `preventDefault()` somente quando a mensagem do erro corresponde a essa corrida (`this.hooks` ou leitura de `content`/`hooks`). Outras rejeições continuam sendo reportadas normalmente. A limpeza segue chamando `rendition.destroy()` e `openedBook.destroy()`; é uma mitigação localizada de uma corrida da biblioteca, sem afetar conteúdo ou sandbox.
+- **Arquivo:** `src/features/reader/EpubReader.tsx`.
+- **Verificação:** `unhandledrejection` com a mensagem do WebKit sem o guard continua virando `pageerror`; a suíte E2E completa (que antes falhava de forma intermitente) passou em Chromium e WebKit.
+
+---
+
 ## Observações que não são bugs do aplicativo
 - **Chromium:** `Permissions policy violation: unload is not allowed in this document.` — aviso emitido pelo próprio Chromium porque dependências (`pdfjs-dist`/`epubjs`) registram listeners de `unload`. Não afeta o funcionamento e não é um erro da aplicação.
 - **WebKit:** a mensagem de `UnknownError` de Blob/IndexedDB citada no item 2 era do ambiente do navegador e foi resolvida no app com o armazenamento em `ArrayBuffer`.
+- **Playwright (trace):** com `trace: 'retain-on-failure'`, o Playwright injeta scripts em frames para capturar snapshots. No iframe do EPUB (`sandbox="allow-same-origin"`, sem `allow-scripts`) isso gera no console `Blocked script execution in 'about:srcdoc' because the document's frame is sandboxed...`. É o sandbox funcionando: nenhum script do EPUB é executado. O teste E2E ignora apenas essa mensagem (além do aviso de `unload` e do bloqueio de CSP da imagem quebrada `src="x"` do EPUB malicioso, que também é o comportamento desejado) e continua exigindo zero scripts, zero `on*` e zero URLs suspeitas no documento.
+- **WebKit (capas):** imagens de capa usam `loading="lazy"`; fora da viewport elas só são buscadas ao entrar na tela. O helper `waitForImageLoaded` do E2E passou a chamar `scrollIntoViewIfNeeded()` antes de verificar a imagem — comportamento esperado, não é bug.
+- **WebKit (input de arquivo):** um arquivo com extensão fora do `accept` do input de restauração dispara `change`, mas o WebKit esvazia `input.files`. O teste de backup inválido passou a usar um `.json` com conteúdo inválido (extensão aceita) e a aguardar o botão de restaurar ficar habilitado, pois o app ignora corretamente entradas enquanto uma exportação está em andamento.
 
 ## Pendências de verificação
 - Teste em **iPhone físico** (Safari real e modo Tela de Início) ainda não realizado; a validação móvel usou WebKit do Playwright com descritor de iPhone 14.

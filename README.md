@@ -109,13 +109,20 @@ O `vite.config.ts` usa `base: './'`, portanto o build funciona em qualquer subca
 ## Testes
 
 - **Unitários** (`tests/unit`): detecção de formato e magic bytes, higienização de EPUB (scripts, eventos, URLs, CSS e preservação de conteúdo legítimo), preferências e normalização, utilitários, banco IndexedDB (incluindo armazenamento em `ArrayBuffer`), abertura de CBZ/CBR (WASM real, RAR5 real, senha, limites de expansão), importação de todos os fixtures válidos e inválidos, metadados do `ComicInfo.xml`, exportação/restauração de backups (completo, progresso, mesclar, substituir, backups adulterados e inválidos).
-- **Ponta a ponta** (`e2e/`, Playwright): projetado para Chromium (Pixel 7, 390×844) e WebKit (iPhone 14). Cobre importação dos quatro formatos, capas, navegação, progresso, recarga, modo offline, backup/restauração, validação de PWA e ausência de requisições externas.
+- **Ponta a ponta** (`e2e/estante.spec.ts`, Playwright): 3 especificações executadas em **Chromium** (Pixel 7, viewport 390×844) e **WebKit** (iPhone 14):
+  1. *importa, organiza, lê os quatro formatos, retoma progresso e funciona offline* — arquivos inválidos recusados com mensagem, importação dos 4 formatos + EPUB malicioso, capas reais extraídas, busca (com acentos), filtros, ordenação, leitura de PDF/EPUB/CBZ/CBR com navegação, zoom, modos de quadrinhos (página/vertical), TOC e aparência do EPUB, EPUB malicioso higienizado (0 scripts, 0 `on*`, CSP e sandbox ativos, `__epubPwned` ausente), persistência e retomada após recarregar, service worker + modo offline (inclusive CBR com `unrar.wasm` em cache), layout sem rolagem horizontal a 320px, zero requisições externas e zero erros de console/página (fora os esperados e documentados no `BUGS.md`).
+  2. *exporta backups, apaga tudo, restaura (substituir/mesclar) e aplica progresso* — confere o ZIP completo (manifesto, arquivos e capas), o JSON de progresso, recusa de backup inválido, confirmação em duas etapas para apagar tudo, restauração substituindo e mesclando e restauração parcial de progresso.
+  3. *PWA: manifesto, ícones, service worker e recursos offline* — campos do manifesto, todos os ícones respondendo, `apple-touch-icon`, `sw.js` com precache e `unrar.wasm`, `sw.js` sem URLs externas.
+
+Antes de rodar o E2E pela primeira vez, instale os navegadores do Playwright: `npx playwright install chromium webkit`. O `playwright.config.ts` sobe `npm run preview` na porta 4173 (ou reaproveita um servidor já ativo).
 
 ### Situação real dos testes
 
 - `npm run typecheck`, `npm test` (**9 arquivos, 87 testes**) e `npm run build`: executados e aprovados neste ambiente (Windows) e no fluxo do GitHub Actions (Ubuntu).
-- Validação de navegador: os fluxos principais foram exercitados em **Chromium headless e WebKit (emulação iPhone 14 via Playwright)** durante o desenvolvimento (importação dos 4 formatos, leitura, navegação, TOC, aparência, backup/restauração, EPUB malicioso higienizado, zero requisições externas).
-- **Não foi possível testar em um iPhone físico** (Safari real e modo Tela de Início). O WebKit do Playwright é uma emulação próxima, mas não substitui a verificação no aparelho.
+- **E2E:** `npx playwright test --project=chromium` → **3 testes aprovados** (~2min); `npx playwright test --project=webkit` → **3 testes aprovados** (~2,5min). Total: 6 execuções aprovadas.
+- Os testes de E2E revelaram e cobriram dois bugs reais corrigidos nesta etapa (itens 9 e 10 do `BUGS.md`: salto de página ao entrar no modo vertical dos quadrinhos e rejeição não tratada do epub.js ao fechar o leitor) e ajustes de robustez dos próprios testes (itens em "Observações" do `BUGS.md`).
+- O workflow do GitHub Actions (`.github/workflows/deploy.yml`) roda `npm ci`, `npm run typecheck`, `npm test` e `npm run build` a cada push; o Playwright não roda no CI.
+- **Não foi possível testar em um iPhone físico** (Safari real e modo Tela de Início). O WebKit do Playwright com descritor de iPhone 14 é uma emulação próxima, mas não substitui a verificação no aparelho.
 
 ---
 
@@ -180,9 +187,9 @@ src/
     reader/                leitores PDF, EPUB e quadrinhos + salvamento de progresso
   hooks/, lib/, pwa/       tema, online, cobertura de capas, utilitários, aviso de atualização
 public/                    ícones, manifest gerado, unrar.wasm, favicon
-fixtures/                  arquivos reais de teste (válidos, inválidos e malicioso) + manifest.json
+fixtures/                  arquivos reais de teste (válidos, inválidos e malicioso) + manifest.json + README.md
 tests/unit/                testes unitários (Vitest)
-e2e/                       configuração/especificações Playwright
+e2e/estante.spec.ts        testes de ponta a ponta (Playwright)
 scripts/                   geração de ícones e fixtures
 .github/workflows/deploy.yml   CI + publicação no GitHub Pages
 ```

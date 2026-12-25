@@ -201,6 +201,8 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const slotRefs = useRef<Array<HTMLDivElement | null>>([]);
   const scrollRafRef = useRef<number | null>(null);
+  /** Página que deve permanecer alinhada enquanto o modo vertical assenta (imagens carregando). */
+  const anchorRef = useRef<number | null>(null);
   const { schedule: scheduleSave } = useProgressSaver(book.id);
 
   // Abre o arquivo CBZ/CBR.
@@ -293,18 +295,80 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
     root.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
   }, []);
 
-  // Ao entrar no modo vertical, posiciona a rolagem na página atual.
+  // Ao voltar para o modo página a página, zera a rolagem.
   useEffect(() => {
-    if (!archive) return;
-    if (prefs.mode === 'vertical') {
-      const frame = window.requestAnimationFrame(() => {
-        const frame2 = window.requestAnimationFrame(() => scrollToPage(currentIndex));
-        return () => window.cancelAnimationFrame(frame2);
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
+    if (!archive || prefs.mode === 'vertical') return;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
-    // currentIndex é intencionalmente omitido: só reposiciona ao trocar de modo/abrir.
+  }, [archive, prefs.mode]);
+
+  // Ao entrar no modo vertical, mantém a página atual alinhada enquanto as imagens
+  // preguiçosas carregam: cada imagem que chega muda a altura dos espaços e, sem
+  // isso, a rolagem (e a página detectada) saltaria para outra página.
+  useEffect(() => {
+    if (prefs.mode !== 'vertical' || !archive) {
+      anchorRef.current = null;
+      return;
+    }
+    const root = scrollRef.current;
+    const strip = root?.firstElementChild instanceof HTMLElement ? root.firstElementChild : null;
+    if (!root || !strip) return;
+
+    const target = currentIndex;
+    anchorRef.current = target;
+    const startedAt = Date.now();
+    let quietTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let done = false;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      anchorRef.current = null;
+      if (quietTimer !== null) window.clearTimeout(quietTimer);
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+    };
+    const align = () => {
+      if (!done) scrollToPage(target);
+    };
+    const targetLoaded = () => {
+      const img = slotRefs.current[target]?.querySelector('img');
+      return img instanceof HTMLImageElement && img.complete && img.naturalWidth > 0;
+    };
+    const scheduleQuietFinish = () => {
+      if (done) return;
+      if (quietTimer !== null) window.clearTimeout(quietTimer);
+      quietTimer = window.setTimeout(finish, 240);
+    };
+    const release = () => finish();
+
+    align();
+    const observer = new ResizeObserver(() => {
+      align();
+      if (targetLoaded() || Date.now() - startedAt > 5000) scheduleQuietFinish();
+    });
+    observer.observe(strip);
+    pollTimer = window.setInterval(() => {
+      if (done) return;
+      align();
+      if (targetLoaded() && quietTimer === null) scheduleQuietFinish();
+      if (Date.now() - startedAt > 5000 && quietTimer === null) scheduleQuietFinish();
+    }, 100);
+
+    // Qualquer gesto do usuário encerra a fixação e devolve o controle da rolagem.
+    root.addEventListener('touchstart', release, { passive: true });
+    root.addEventListener('wheel', release, { passive: true });
+    root.addEventListener('pointerdown', release);
+    window.addEventListener('keydown', release);
+
+    return () => {
+      finish();
+      observer.disconnect();
+      root.removeEventListener('touchstart', release);
+      root.removeEventListener('wheel', release);
+      root.removeEventListener('pointerdown', release);
+      window.removeEventListener('keydown', release);
+    };
+    // currentIndex é lido apenas no instante da troca para o modo vertical.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [archive, prefs.mode, scrollToPage]);
 
@@ -352,6 +416,9 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
   // Detecta a página visível durante a rolagem vertical.
   const handleVerticalScroll = useCallback(() => {
     if (prefsRef.current.mode !== 'vertical') return;
+    // Enquanto a troca para o modo vertical está assentando, a rolagem é
+    // reposicionada pela própria troca de layout e não deve mudar a página.
+    if (anchorRef.current !== null) return;
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
