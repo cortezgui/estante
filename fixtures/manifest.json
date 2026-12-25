@@ -1,0 +1,180 @@
+{
+  "generatedAt": "2026-12-24",
+  "fixtures": [
+    {
+      "path": "cbr/estante-quadrinhos.cbr",
+      "kind": "cbr",
+      "description": "CBR real (RAR5) com 8 páginas JPEG e ComicInfo.xml, criado com o Rar.exe oficial da RARLAB.",
+      "expected": {
+        "ok": true,
+        "title": "Estante em Quadrinhos",
+        "author": "Equipe Estante",
+        "pageCount": 8
+      },
+      "size": 280455,
+      "sha256": "93875946755507deaecc2392d602928a98b1ffce48943ceac43f0af8b16df082"
+    },
+    {
+      "path": "cbz/estante-quadrinhos.cbz",
+      "kind": "cbz",
+      "description": "CBZ válido com 10 páginas JPEG, ComicInfo.xml e arquivos que devem ser ignorados.",
+      "expected": {
+        "ok": true,
+        "title": "Estante em Quadrinhos",
+        "author": "Equipe Estante",
+        "pageCount": 10
+      },
+      "size": 356974,
+      "sha256": "2b370c4b8b976471547c0bd32a04f46602ad50340881bba9b785cbd8fdeb251c"
+    },
+    {
+      "path": "epub/estante-cronicas.epub",
+      "kind": "epub",
+      "description": "EPUB 3 válido com capa, ilustração, 4 capítulos e sumário.",
+      "expected": {
+        "ok": true,
+        "title": "As Crônicas da Estante",
+        "author": "Clara Mendes",
+        "chapterCount": 4
+      },
+      "size": 52217,
+      "sha256": "9a5b0c1c837c9db9931aad63b4b2cd5147a153273c4506c7b80a49db0202d369"
+    },
+    {
+      "path": "epub/unsafe.epub",
+      "kind": "epub",
+      "description": "EPUB com script, iframe, eventos, URLs remotas e CSS malicioso para validar a higienização.",
+      "expected": {
+        "ok": true,
+        "title": "EPUB com Conteúdo Ativo",
+        "author": "Teste de Segurança",
+        "unsafe": true
+      },
+      "size": 52402,
+      "sha256": "bbd82cab4d90c65ef9d5687e3eb527015270cdfbe6294929507a3ad799c38820"
+    },
+    {
+      "path": "invalid/cbz-sem-imagens.cbz",
+      "kind": "cbz",
+      "description": "ZIP válido sem imagens de página.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "não contém imagens"
+      },
+      "size": 305,
+      "sha256": "9a715ef32dbd1bbee8f18daa0bd7f3a505fcd65be99389b202b4ad20e95c48a0"
+    },
+    {
+      "path": "invalid/cbz-truncado.cbz",
+      "kind": "cbz",
+      "description": "CBZ cortado ao meio; assinatura ZIP válida, pacote inválido.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "corrompido"
+      },
+      "size": 178487,
+      "sha256": "5612bc51a916e248546f8c08fad4c5a16960d261597b531b0d35413afbccbc34"
+    },
+    {
+      "path": "invalid/corrompido.pdf",
+      "kind": "pdf",
+      "description": "PDF com assinatura correta e estrutura destruída.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "corrompido"
+      },
+      "size": 1508,
+      "sha256": "6b3b570d06a7a3a29b88437e9f255766f3917c4365dc957fcf3af9b9b5f5b78d"
+    },
+    {
+      "path": "invalid/epub-falso.epub",
+      "kind": "epub",
+      "description": "Arquivo de texto com extensão .epub.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "EPUB válido"
+      },
+      "size": 33,
+      "sha256": "87fedb6504f23c5ea5b64530008888227ea6ce92a29b0e2a33234e1dcdb1f556"
+    },
+    {
+      "path": "invalid/epub-truncado.epub",
+      "kind": "epub",
+      "description": "EPUB cortado em um terço.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "EPUB"
+      },
+      "size": 17405,
+      "sha256": "f53ebd811152bbea52017ac01a8931337bda5658c95ec351143544d36acc49ef"
+    },
+    {
+      "path": "invalid/nota.txt",
+      "kind": "outro",
+      "description": "Extensão não suportada.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "Formato não reconhecido"
+      },
+      "size": 37,
+      "sha256": "0da845e2d076bcbb2c8c6184a75022bec1b81e83f288957d69ac3b2239866810"
+    },
+    {
+      "path": "invalid/rar-como-cbz.cbz",
+      "kind": "cbz",
+      "description": "Arquivo RAR renomeado como .cbz (extensão não combina com o conteúdo).",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "ZIP válido"
+      },
+      "size": 280455,
+      "sha256": "93875946755507deaecc2392d602928a98b1ffce48943ceac43f0af8b16df082"
+    },
+    {
+      "path": "invalid/senha.cbr",
+      "kind": "cbr",
+      "description": "CBR protegido por senha (senha de teste: Estante123).",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "senha"
+      },
+      "size": 281347,
+      "sha256": "9170eb831e03d0c448ffd1060e3257c63c94b0d2de45ab2f4c502c28b6ba07a8"
+    },
+    {
+      "path": "invalid/vazio.pdf",
+      "kind": "pdf",
+      "description": "Arquivo com zero bytes.",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "vazio"
+      },
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "invalid/zip-como-cbr.cbr",
+      "kind": "cbr",
+      "description": "Arquivo ZIP renomeado como .cbr (extensão não combina com o conteúdo).",
+      "expected": {
+        "ok": false,
+        "errorIncludes": "RAR válido"
+      },
+      "size": 356974,
+      "sha256": "2b370c4b8b976471547c0bd32a04f46602ad50340881bba9b785cbd8fdeb251c"
+    },
+    {
+      "path": "pdf/estante-guia.pdf",
+      "kind": "pdf",
+      "description": "PDF válido de 8 páginas com metadados, capa e texto em português.",
+      "expected": {
+        "ok": true,
+        "title": "Estante: Guia de Leitura",
+        "author": "Projeto Estante",
+        "pageCount": 8
+      },
+      "size": 7561,
+      "sha256": "467388496bf419e7b9293cdedda9b89d0f4b0ce19a58f077244de57da6bbb9e6"
+    }
+  ]
+}

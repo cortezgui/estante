@@ -1,0 +1,648 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
+  GalleryHorizontal,
+  Maximize2,
+  Minus,
+  Plus,
+  RotateCcw,
+  Rows3,
+} from 'lucide-react';
+import { Spinner } from '../../components/Spinner';
+import { normalizeComicPreferences } from '../../lib/preferences';
+import { clamp, formatPercent } from '../../lib/utils';
+import type { BookRecord, BookProgress, ComicPreferences } from '../../types';
+import {
+  openCbrArchive,
+  openCbzArchive,
+  type ComicArchive,
+} from '../comic/archive';
+import { describeError } from '../import/errors';
+import { ReaderTopBar } from './ReaderTopBar';
+import { useProgressSaver } from './useProgressSaver';
+
+interface ComicReaderProps {
+  book: BookRecord;
+  blob: Blob;
+  onExit: () => void;
+}
+
+const ZOOM_MIN = 1;
+const ZOOM_MAX = 3;
+const ZOOM_STEP = 0.25;
+
+interface ComicPageProps {
+  archive: ComicArchive;
+  index: number;
+  total: number;
+  variant: 'horizontal-contain' | 'horizontal-width' | 'vertical';
+  frameWidth?: number;
+  frameHeight?: number;
+  lazy?: boolean;
+  scrollRootRef?: React.RefObject<HTMLDivElement | null>;
+  slotRef?: (element: HTMLDivElement | null) => void;
+}
+
+function ComicPage({
+  archive,
+  index,
+  total,
+  variant,
+  frameWidth,
+  frameHeight,
+  lazy = false,
+  scrollRootRef,
+  slotRef,
+}: ComicPageProps) {
+  const holderRef = useRef<HTMLDivElement | null>(null);
+  const [near, setNear] = useState(!lazy);
+  const [url, setUrl] = useState<string | null>(null);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(lazy ? 'loading' : 'loading');
+
+  useEffect(() => {
+    if (!lazy) {
+      setNear(true);
+      return;
+    }
+    const element = holderRef.current;
+    if (!element) return;
+    setNear(false);
+    const root = scrollRootRef?.current ?? null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) setNear(entry.isIntersecting);
+      },
+      { root, rootMargin: '180% 0px 180% 0px', threshold: 0.01 },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [lazy, scrollRootRef]);
+
+  useEffect(() => {
+    if (!near) {
+      setUrl(null);
+      setStatus('loading');
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setStatus('loading');
+    archive
+      .getPageBlob(index)
+      .then((pageBlob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(pageBlob);
+        setUrl(objectUrl);
+        setStatus('ready');
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setUrl(null);
+          setStatus('error');
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [archive, index, near]);
+
+  const alt = `Página ${index + 1} de ${total}`;
+
+  if (variant === 'vertical') {
+    return (
+      <div
+        ref={(element) => {
+          holderRef.current = element;
+          slotRef?.(element);
+        }}
+        className="comic-vertical-slot"
+        data-page-index={index}
+      >
+        {status === 'ready' && url ? (
+          <img
+            src={url}
+            alt={alt}
+            className="comic-vertical-img"
+            draggable={false}
+            loading="lazy"
+            decoding="async"
+          />
+        ) : status === 'error' ? (
+          <div className="comic-page-error" role="img" aria-label={alt}>
+            <AlertCircle size={26} aria-hidden="true" />
+            <span>Não foi possível exibir esta página.</span>
+          </div>
+        ) : (
+          <div className="comic-page-placeholder" role="img" aria-label={`${alt} — carregando`}>
+            <Spinner size={22} />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const style: React.CSSProperties = {};
+  if (frameWidth && frameHeight) {
+    style.width = `${Math.round(frameWidth)}px`;
+    style.height = `${Math.round(frameHeight)}px`;
+  } else if (frameWidth) {
+    style.width = `${Math.round(frameWidth)}px`;
+  }
+
+  return (
+    <div
+      ref={holderRef}
+      className={`comic-h-page ${variant === 'horizontal-contain' ? 'is-contain' : 'is-width'}`}
+      style={style}
+      data-testid="comic-page"
+    >
+      {status === 'ready' && url ? (
+        <img src={url} alt={alt} draggable={false} decoding="async" data-testid="comic-image" />
+      ) : status === 'error' ? (
+        <div className="comic-page-error comic-page-error-h" role="img" aria-label={alt}>
+          <AlertCircle size={28} aria-hidden="true" />
+          <span>Não foi possível exibir esta página.</span>
+        </div>
+      ) : (
+        <div className="comic-page-loader" role="img" aria-label={`${alt} — carregando`}>
+          <Spinner size={26} label="Carregando página…" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
+  const initialPrefs = useMemo(() => normalizeComicPreferences(book.preferences.comic), [book.preferences.comic]);
+  const initialIndex = useMemo(() => {
+    const saved = book.progress.currentPage;
+    return typeof saved === 'number' && Number.isFinite(saved) && saved >= 1 ? Math.floor(saved) - 1 : 0;
+  }, [book.progress.currentPage]);
+
+  const [archive, setArchive] = useState<ComicArchive | null>(null);
+  const [totalPages, setTotalPages] = useState(0);
+  const [currentIndex, setCurrentIndex] = useState(initialIndex);
+  const [prefs, setPrefs] = useState<ComicPreferences>(initialPrefs);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState('Abrindo arquivo…');
+  const [loadingProgress, setLoadingProgress] = useState<number | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [resumeNotice, setResumeNotice] = useState<number | null>(initialIndex > 0 ? initialIndex + 1 : null);
+  const [viewport, setViewport] = useState({ width: 0, height: 0 });
+
+  const archiveRef = useRef<ComicArchive | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const slotRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const scrollRafRef = useRef<number | null>(null);
+  const { schedule: scheduleSave } = useProgressSaver(book.id);
+
+  // Abre o arquivo CBZ/CBR.
+  useEffect(() => {
+    let cancelled = false;
+    const previous = archiveRef.current;
+    archiveRef.current = null;
+    previous?.dispose();
+    setArchive(null);
+    setTotalPages(0);
+    setLoadError(null);
+    setLoadingProgress(null);
+    setLoadingDetail(book.format === 'cbr' ? 'Descompactando CBR…' : 'Abrindo CBZ…');
+
+    void (async () => {
+      let created: ComicArchive | null = null;
+      try {
+        const buffer = await blob.arrayBuffer();
+        if (cancelled) return;
+        if (book.format === 'cbr') {
+          created = await openCbrArchive(buffer, (done, total) => {
+            if (!cancelled) {
+              setLoadingProgress(total > 0 ? done / total : null);
+              setLoadingDetail(`Descompactando imagens (${done}/${total})…`);
+            }
+          });
+        } else {
+          created = await openCbzArchive(buffer);
+        }
+        if (cancelled) {
+          created.dispose();
+          return;
+        }
+        archiveRef.current = created;
+        slotRefs.current = [];
+        setCurrentIndex((index) => clamp(index, 0, Math.max(0, created!.pageCount - 1)));
+        setTotalPages(created.pageCount);
+        setArchive(created);
+      } catch (error) {
+        if (!cancelled) {
+          setLoadError(
+            describeError(error, 'Não foi possível abrir este arquivo de quadrinhos. Ele pode estar corrompido.'),
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [blob, book.format, loadAttempt]);
+
+  useEffect(() => {
+    return () => {
+      archiveRef.current?.dispose();
+      archiveRef.current = null;
+    };
+  }, []);
+
+  // Mede a área disponível para o modo página a página.
+  useEffect(() => {
+    const element = mainRef.current;
+    if (!element) return;
+    let timer: number | null = null;
+    const update = () => {
+      const rect = element.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      if (width > 0 && height > 0) {
+        setViewport((current) => (current.width === width && current.height === height ? current : { width, height }));
+      }
+    };
+    update();
+    const observer = new ResizeObserver(() => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(update, 90);
+    });
+    observer.observe(element);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, []);
+
+  const scrollToPage = useCallback((index: number) => {
+    const root = scrollRef.current;
+    const element = slotRefs.current[index];
+    if (!root || !element) return;
+    const top = element.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - 8;
+    root.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
+  }, []);
+
+  // Ao entrar no modo vertical, posiciona a rolagem na página atual.
+  useEffect(() => {
+    if (!archive) return;
+    if (prefs.mode === 'vertical') {
+      const frame = window.requestAnimationFrame(() => {
+        const frame2 = window.requestAnimationFrame(() => scrollToPage(currentIndex));
+        return () => window.cancelAnimationFrame(frame2);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    scrollRef.current?.scrollTo({ top: 0, left: 0 });
+    // currentIndex é intencionalmente omitido: só reposiciona ao trocar de modo/abrir.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [archive, prefs.mode, scrollToPage]);
+
+  // Salva página atual e progresso.
+  useEffect(() => {
+    if (!archive || totalPages < 1) return;
+    const progress: BookProgress = {
+      percentage: clamp((currentIndex + 1) / totalPages, 0, 1),
+      currentPage: currentIndex + 1,
+      totalPages,
+      updatedAt: Date.now(),
+    };
+    scheduleSave({ progress }, 250);
+  }, [archive, currentIndex, totalPages, scheduleSave]);
+
+  useEffect(() => {
+    if (resumeNotice === null) return;
+    const timer = window.setTimeout(() => setResumeNotice(null), 3600);
+    return () => window.clearTimeout(timer);
+  }, [resumeNotice]);
+
+  const updatePrefs = useCallback(
+    (patch: Partial<ComicPreferences>) => {
+      const next = normalizeComicPreferences({ ...prefsRef.current, ...patch });
+      setPrefs(next);
+      scheduleSave({ preferences: { ...book.preferences, comic: next } }, 150);
+    },
+    [book.preferences, scheduleSave],
+  );
+
+  const goToPage = useCallback(
+    (next: number) => {
+      if (!archive) return;
+      const clamped = clamp(Math.round(next), 0, archive.pageCount - 1);
+      setCurrentIndex(clamped);
+      if (prefsRef.current.mode === 'vertical') {
+        window.requestAnimationFrame(() => scrollToPage(clamped));
+      } else {
+        scrollRef.current?.scrollTo({ top: 0, left: 0 });
+      }
+    },
+    [archive, scrollToPage],
+  );
+
+  // Detecta a página visível durante a rolagem vertical.
+  const handleVerticalScroll = useCallback(() => {
+    if (prefsRef.current.mode !== 'vertical') return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const root = scrollRef.current;
+      if (!root || prefsRef.current.mode !== 'vertical') return;
+      const rootRect = root.getBoundingClientRect();
+      const focusY = rootRect.top + rootRect.height * 0.42;
+      let bestIndex = -1;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (let index = 0; index < slotRefs.current.length; index += 1) {
+        const element = slotRefs.current[index];
+        if (!element) continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.top <= focusY && rect.bottom >= focusY) {
+          bestIndex = index;
+          bestDistance = 0;
+          break;
+        }
+        const distance = Math.min(Math.abs(rect.top - focusY), Math.abs(rect.bottom - focusY));
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          bestIndex = index;
+        }
+      }
+      if (bestIndex >= 0) {
+        setCurrentIndex((previous) => (previous === bestIndex ? previous : bestIndex));
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, []);
+
+  // Atalhos de teclado no modo página a página.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (prefsRef.current.mode !== 'horizontal' || !archive) return;
+      const target = event.target as HTMLElement | null;
+      if (target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
+      if (event.key === 'ArrowRight' || event.key === 'PageDown') {
+        event.preventDefault();
+        goToPage(currentIndex + 1);
+      } else if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
+        event.preventDefault();
+        goToPage(currentIndex - 1);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        goToPage(0);
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        goToPage(archive.pageCount - 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [archive, currentIndex, goToPage]);
+
+  const zoomOut = () => updatePrefs({ zoom: clamp(Math.round((prefs.zoom - ZOOM_STEP) * 100) / 100, ZOOM_MIN, ZOOM_MAX) });
+  const zoomIn = () => updatePrefs({ zoom: clamp(Math.round((prefs.zoom + ZOOM_STEP) * 100) / 100, ZOOM_MIN, ZOOM_MAX) });
+  const resetZoom = () => updatePrefs({ zoom: 1 });
+
+  const percent = totalPages > 0 ? (currentIndex + 1) / totalPages : 0;
+  const archiveReady = Boolean(archive && totalPages > 0);
+  const isVertical = prefs.mode === 'vertical';
+  const padding = 24;
+  const availableWidth = Math.max(100, viewport.width - padding);
+  const availableHeight = Math.max(100, viewport.height - padding);
+  const frameWidth = availableWidth * prefs.zoom;
+  const frameHeight = prefs.fit === 'contain' ? availableHeight * prefs.zoom : undefined;
+  const formatLabel = book.format.toUpperCase();
+
+  return (
+    <div className="reader-shell comic-reader" data-testid="comic-reader">
+      <ReaderTopBar
+        title={book.title}
+        subtitle={`${formatLabel} · Quadrinhos${totalPages > 0 ? ` · ${totalPages} páginas` : ''}`}
+        onBack={onExit}
+      />
+
+      <main className="reader-main comic-main" ref={mainRef}>
+        {loadError ? (
+          <div className="reader-error" role="alert">
+            <span className="reader-error-icon" aria-hidden="true">
+              <AlertCircle size={28} />
+            </span>
+            <h2>Não foi possível abrir este arquivo</h2>
+            <p>{loadError}</p>
+            <div className="reader-error-actions">
+              <button type="button" className="btn btn-primary" onClick={onExit}>
+                Voltar à biblioteca
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => setLoadAttempt((value) => value + 1)}>
+                <RotateCcw size={17} aria-hidden="true" />
+                Tentar novamente
+              </button>
+            </div>
+          </div>
+        ) : !archiveReady || !archive ? (
+          <div className="reader-status">
+            <Spinner size={30} label={loadingDetail} />
+            {loadingProgress !== null ? (
+              <div className="reader-load-progress">
+                <div className="progress-track progress-track-lg">
+                  <span style={{ width: `${Math.round(loadingProgress * 100)}%` }} />
+                </div>
+                <span>{Math.round(loadingProgress * 100)}%</span>
+              </div>
+            ) : null}
+            {book.format === 'cbr' ? (
+              <p className="reader-status-note">
+                Arquivos CBR são descompactados neste dispositivo. Quanto maior o arquivo, mais tempo pode levar.
+              </p>
+            ) : null}
+          </div>
+        ) : isVertical ? (
+          <div
+            className="comic-scroll comic-vertical-scroll"
+            ref={scrollRef}
+            onScroll={handleVerticalScroll}
+            data-testid="comic-vertical-scroll"
+          >
+            <div
+              className="comic-vertical-strip"
+              style={{ '--comic-zoom': String(prefs.zoom) } as React.CSSProperties}
+            >
+              {archive.pageNames.map((_, index) => (
+                <ComicPage
+                  key={`v-${index}`}
+                  archive={archive}
+                  index={index}
+                  total={totalPages}
+                  variant="vertical"
+                  lazy
+                  scrollRootRef={scrollRef}
+                  slotRef={(element) => {
+                    slotRefs.current[index] = element;
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="comic-scroll comic-horizontal-scroll" ref={scrollRef} data-testid="comic-horizontal-scroll">
+            <div className="comic-horizontal-stage">
+              {viewport.width > 0 ? (
+                <ComicPage
+                  key={`h-${currentIndex}-${prefs.fit}`}
+                  archive={archive}
+                  index={currentIndex}
+                  total={totalPages}
+                  variant={prefs.fit === 'contain' ? 'horizontal-contain' : 'horizontal-width'}
+                  frameWidth={frameWidth}
+                  frameHeight={frameHeight}
+                />
+              ) : null}
+            </div>
+          </div>
+        )}
+
+        {archiveReady && resumeNotice !== null ? (
+          <div className="reader-notice" role="status">
+            <RotateCcw size={15} aria-hidden="true" />
+            Retomado da página {resumeNotice}
+          </div>
+        ) : null}
+      </main>
+
+      {archiveReady ? (
+        <footer className="reader-bottombar">
+          <div className="reader-control-row">
+            <div className="segmented-control compact" role="group" aria-label="Modo de leitura">
+              <button
+                type="button"
+                className={!isVertical ? 'is-active' : ''}
+                onClick={() => updatePrefs({ mode: 'horizontal' })}
+                aria-pressed={!isVertical}
+                title="Página a página"
+              >
+                <GalleryHorizontal size={15} aria-hidden="true" />
+                Página
+              </button>
+              <button
+                type="button"
+                className={isVertical ? 'is-active' : ''}
+                onClick={() => updatePrefs({ mode: 'vertical' })}
+                aria-pressed={isVertical}
+                title="Rolagem vertical"
+                data-testid="comic-mode-vertical"
+              >
+                <Rows3 size={15} aria-hidden="true" />
+                Vertical
+              </button>
+            </div>
+
+            <div className="zoom-control" role="group" aria-label="Zoom">
+              <button
+                type="button"
+                onClick={zoomOut}
+                disabled={prefs.zoom <= ZOOM_MIN}
+                aria-label="Diminuir zoom"
+              >
+                <Minus size={18} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="zoom-value"
+                onClick={resetZoom}
+                aria-label={`Zoom de ${Math.round(prefs.zoom * 100)} por cento. Toque para restaurar 100%`}
+              >
+                {Math.round(prefs.zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={zoomIn}
+                disabled={prefs.zoom >= ZOOM_MAX}
+                aria-label="Aumentar zoom"
+              >
+                <Plus size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            {!isVertical ? (
+              <div className="segmented-control compact fit-control" role="group" aria-label="Ajuste da página">
+                <button
+                  type="button"
+                  className={prefs.fit === 'contain' ? 'is-active' : ''}
+                  onClick={() => updatePrefs({ fit: 'contain' })}
+                  aria-pressed={prefs.fit === 'contain'}
+                  title="Ajustar à tela"
+                >
+                  <Maximize2 size={15} aria-hidden="true" />
+                  Tela
+                </button>
+                <button
+                  type="button"
+                  className={prefs.fit === 'width' ? 'is-active' : ''}
+                  onClick={() => updatePrefs({ fit: 'width' })}
+                  aria-pressed={prefs.fit === 'width'}
+                  title="Ajustar à largura"
+                >
+                  <ArrowLeftRight size={15} aria-hidden="true" />
+                  Largura
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="page-nav-row">
+            <button
+              type="button"
+              className="reader-icon-btn"
+              onClick={() => goToPage(currentIndex - 1)}
+              disabled={currentIndex <= 0}
+              aria-label="Página anterior"
+            >
+              <ChevronLeft size={24} aria-hidden="true" />
+            </button>
+            <div className="page-slider-wrap">
+              <div className="page-slider-label">
+                <span data-testid="comic-page-label">
+                  Página {currentIndex + 1} de {totalPages}
+                </span>
+                <span>{formatPercent(percent)}</span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={Math.max(1, totalPages)}
+                step={1}
+                value={currentIndex + 1}
+                onChange={(event) => goToPage(Number(event.target.value) - 1)}
+                aria-label="Ir para página"
+                data-testid="comic-slider"
+              />
+            </div>
+            <button
+              type="button"
+              className="reader-icon-btn"
+              onClick={() => goToPage(currentIndex + 1)}
+              disabled={currentIndex >= totalPages - 1}
+              aria-label="Próxima página"
+              data-testid="comic-next"
+            >
+              <ChevronRight size={24} aria-hidden="true" />
+            </button>
+          </div>
+        </footer>
+      ) : null}
+    </div>
+  );
+}

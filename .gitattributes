@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.wasm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.epub binary
+*.cbz binary
+*.cbr binary
+*.zip binary
