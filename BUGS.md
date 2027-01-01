@@ -70,6 +70,34 @@ Registro dos defeitos reais observados durante o desenvolvimento, com causa e co
 - **Arquivo:** `src/features/reader/EpubReader.tsx`.
 - **Verificação:** `unhandledrejection` com a mensagem do WebKit sem o guard continua virando `pageerror`; a suíte E2E completa (que antes falhava de forma intermitente) passou em Chromium e WebKit.
 
+## 11. Pinça no EPUB disputava com o zoom nativo do Safari
+- **Sintoma:** no leitor EPUB em WebKit/iOS, o gesto de pinça podia ser capturado pelo navegador (zoom da página/iframe) em vez de ajustar apenas o tamanho do texto; em alguns toques o conteúdo também rolava durante o gesto.
+- **Causa:** os eventos proprietários `gesturestart`/`gesturechange` do WebKit não eram cancelados, e o listener de `touchmove` no documento do iframe era passivo, impedindo `preventDefault` durante a pinça. Toques em botões e campos também podiam iniciar o gesto.
+- **Correção:** o leitor EPUB passou a cancelar `gesturestart`/`gesturechange`, registrar `touchmove` com `passive: false` e chamar `preventDefault` durante a pinça; o `touchstart` ignora alvos interativos e a pinça ajusta `fontSize` dentro dos limites de 80–180%.
+- **Arquivo:** `src/features/reader/EpubReader.tsx`.
+- **Verificação:** revisão dos eventos e suíte E2E de EPUB executada em Chromium e WebKit; a pinça multitoque física em iPhone real permanece pendente de teste no aparelho.
+
+## 12. Ferramenta de seleção do PDF podia ficar cortada pela área rolável
+- **Sintoma:** ao selecionar texto no modo texto experimental do PDF, a barra de destaque podia aparecer deslocada ou fora da área visível quando a página estava ampliada/rolada.
+- **Causa:** a barra estava posicionada dentro de `.pdf-scroll`, que tem rolagem própria; as coordenadas da seleção podiam ficar relativas ao conteúdo rolado, e não à viewport do leitor.
+- **Correção:** a barra de seleção passou a ser renderizada como sobreposição em `main`, fora de `.pdf-scroll`, com `data-no-gesture` e `onMouseDown` impedindo que o clique na barra apagasse a seleção antes do destaque.
+- **Arquivo:** `src/features/reader/PdfReader.tsx`, `src/features/reader/EpubReader.tsx`.
+- **Verificação:** fluxo E2E de seleção, destaque e anotação em PDF e EPUB aprovado em Chromium e WebKit (viewport 390×844 e iPhone 14).
+
+## 13. Destaques e anotações de PDF ficavam inacessíveis ao desligar o modo texto
+- **Sintoma:** depois de destacar um trecho no modo texto experimental do PDF, desligar o modo texto e reabrir o livro, as abas **Destaques** e **Notas** sumiam de "Marcadores e notas"; os dados continuavam salvos, mas não podiam ser consultados.
+- **Causa:** `ReaderNotesSheet` recebia `canHighlight={Boolean(prefs.textMode)}`; esse valor controlava tanto a criação de novos destaques quanto a exibição das abas, ocultando também os destaques já existentes.
+- **Correção:** a condição passou a ser `Boolean(prefs.textMode) || highlights.length > 0 || annotations.length > 0`, mantendo as abas visíveis quando há conteúdo salvo mesmo sem o modo texto ativo.
+- **Arquivo:** `src/features/reader/PdfReader.tsx`.
+- **Verificação:** teste E2E de PDF avançado: destaque e nota criados no modo texto, modo desligado, recarga da página e consulta dos dois itens restaurados em Chromium e WebKit.
+
+## 14. Capa restaurada de backup usava URL de objeto já revogada no WebKit
+- **Sintoma:** no WebKit, ao restaurar um backup completo depois de apagar a biblioteca, o console registrava `Failed to load resource` para uma URL `blob:` da capa; a capa podia piscar quebrada antes de carregar a imagem nova.
+- **Causa:** `useCoverUrls` limpava a URL no `ref` e revogava o blob ao mudar a revisão, mas não limpava o estado React nem impedia o retorno da URL antiga durante o render da nova revisão. Como o backup preserva o ID do livro, a capa restaurada recebia a URL revogada da mesma ID antes do efeito rodar.
+- **Correção:** o efeito marca a revisão como alterada e atualiza o estado para vazio, e o hook retorna `{}` enquanto a revisão atual ainda não foi processada, evitando entregar URLs de uma geração anterior.
+- **Arquivo:** `src/hooks/useCoverUrls.ts`.
+- **Verificação:** novo E2E de backup estendido (apagar tudo → restaurar → reabrir) passou em Chromium e WebKit sem erro de console; o E2E de backup existente também passou.
+
 ---
 
 ## Observações que não são bugs do aplicativo
@@ -78,6 +106,7 @@ Registro dos defeitos reais observados durante o desenvolvimento, com causa e co
 - **Playwright (trace):** com `trace: 'retain-on-failure'`, o Playwright injeta scripts em frames para capturar snapshots. No iframe do EPUB (`sandbox="allow-same-origin"`, sem `allow-scripts`) isso gera no console `Blocked script execution in 'about:srcdoc' because the document's frame is sandboxed...`. É o sandbox funcionando: nenhum script do EPUB é executado. O teste E2E ignora apenas essa mensagem (além do aviso de `unload` e do bloqueio de CSP da imagem quebrada `src="x"` do EPUB malicioso, que também é o comportamento desejado) e continua exigindo zero scripts, zero `on*` e zero URLs suspeitas no documento.
 - **WebKit (capas):** imagens de capa usam `loading="lazy"`; fora da viewport elas só são buscadas ao entrar na tela. O helper `waitForImageLoaded` do E2E passou a chamar `scrollIntoViewIfNeeded()` antes de verificar a imagem — comportamento esperado, não é bug.
 - **WebKit (input de arquivo):** um arquivo com extensão fora do `accept` do input de restauração dispara `change`, mas o WebKit esvazia `input.files`. O teste de backup inválido passou a usar um `.json` com conteúdo inválido (extensão aceita) e a aguardar o botão de restaurar ficar habilitado, pois o app ignora corretamente entradas enquanto uma exportação está em andamento.
+- **PDF em rolagem vertical (E2E):** as páginas verticais são renderizadas sob demanda com um espaço reservado proporcional; ao rolar até o fim, as páginas que entram na tela ganham a altura real e o conteúdo inferior cresce, então uma única atribuição de `scrollTop` podia parar antes do fim (o teste lia "Página 5 de 8" no WebKit em vez da página final). O aplicativo não tem defeito nesse fluxo — o indicador reflete corretamente a página visível naquele instante; o teste passou a repetir a rolagem até a altura estabilizar.
 
 ## Pendências de verificação
 - Teste em **iPhone físico** (Safari real e modo Tela de Início) ainda não realizado; a validação móvel usou WebKit do Playwright com descritor de iPhone 14.

@@ -1,6 +1,17 @@
 import { openDB, deleteDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { blobToArrayBuffer } from '../lib/utils';
-import type { BookPreferences, BookProgress, BookRecord } from '../types';
+import { defaultGlobalSettings, normalizeGlobalSettings } from '../lib/preferences';
+import type {
+  AnnotationRecord,
+  BookPreferences,
+  BookProgress,
+  BookRecord,
+  BookmarkRecord,
+  CollectionRecord,
+  GlobalReaderSettings,
+  HighlightRecord,
+  ReadingSessionRecord,
+} from '../types';
 
 /**
  * Arquivos e capas são guardados como ArrayBuffer em vez de Blob: o WebKit
@@ -27,10 +38,38 @@ interface EstanteDB extends DBSchema {
     key: string;
     value: StoredBinary;
   };
+  bookmarks: {
+    key: string;
+    value: BookmarkRecord;
+    indexes: { 'by-book': string };
+  };
+  highlights: {
+    key: string;
+    value: HighlightRecord;
+    indexes: { 'by-book': string };
+  };
+  annotations: {
+    key: string;
+    value: AnnotationRecord;
+    indexes: { 'by-book': string; 'by-highlight': string };
+  };
+  sessions: {
+    key: string;
+    value: ReadingSessionRecord;
+    indexes: { 'by-book': string };
+  };
+  collections: {
+    key: string;
+    value: CollectionRecord;
+  };
+  settings: {
+    key: string;
+    value: GlobalReaderSettings;
+  };
 }
 
 export const DB_NAME = 'estante-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<EstanteDB>> | null = null;
 
@@ -38,6 +77,7 @@ export function getDatabase(): Promise<IDBPDatabase<EstanteDB>> {
   if (!dbPromise) {
     dbPromise = openDB<EstanteDB>(DB_NAME, DB_VERSION, {
       upgrade(db) {
+        // v1 — biblioteca, arquivos e capas. Nunca recriar se já existirem.
         if (!db.objectStoreNames.contains('books')) {
           const books = db.createObjectStore('books', { keyPath: 'id' });
           books.createIndex('by-added', 'addedAt');
@@ -47,6 +87,31 @@ export function getDatabase(): Promise<IDBPDatabase<EstanteDB>> {
         }
         if (!db.objectStoreNames.contains('covers')) {
           db.createObjectStore('covers');
+        }
+        // v2 — leitura avançada. A atualização é apenas aditiva: os dados da
+        // biblioteca e das preferências existentes permanecem intactos.
+        if (!db.objectStoreNames.contains('bookmarks')) {
+          const store = db.createObjectStore('bookmarks', { keyPath: 'id' });
+          store.createIndex('by-book', 'bookId');
+        }
+        if (!db.objectStoreNames.contains('highlights')) {
+          const store = db.createObjectStore('highlights', { keyPath: 'id' });
+          store.createIndex('by-book', 'bookId');
+        }
+        if (!db.objectStoreNames.contains('annotations')) {
+          const store = db.createObjectStore('annotations', { keyPath: 'id' });
+          store.createIndex('by-book', 'bookId');
+          store.createIndex('by-highlight', 'highlightId');
+        }
+        if (!db.objectStoreNames.contains('sessions')) {
+          const store = db.createObjectStore('sessions', { keyPath: 'id' });
+          store.createIndex('by-book', 'bookId');
+        }
+        if (!db.objectStoreNames.contains('collections')) {
+          db.createObjectStore('collections', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('settings')) {
+          db.createObjectStore('settings');
         }
       },
       blocked() {
@@ -133,6 +198,7 @@ export interface BookPatch {
   lastOpenedAt?: number;
   title?: string;
   author?: string;
+  favorite?: boolean;
 }
 
 export async function updateBook(id: string, patch: BookPatch): Promise<BookRecord | undefined> {
@@ -150,6 +216,7 @@ export async function updateBook(id: string, patch: BookPatch): Promise<BookReco
   if (patch.lastOpenedAt !== undefined) next.lastOpenedAt = Math.max(current.lastOpenedAt ?? 0, patch.lastOpenedAt);
   if (patch.title !== undefined) next.title = patch.title;
   if (patch.author !== undefined) next.author = patch.author;
+  if (patch.favorite !== undefined) next.favorite = patch.favorite;
   await store.put(next);
   await tx.done;
   return next;
@@ -161,24 +228,158 @@ export async function resetBookProgress(id: string): Promise<BookRecord | undefi
 
 export async function deleteBook(id: string): Promise<void> {
   const db = await getDatabase();
-  const tx = db.transaction(['books', 'files', 'covers'], 'readwrite');
-  await Promise.all([
-    tx.objectStore('books').delete(id),
-    tx.objectStore('files').delete(id),
-    tx.objectStore('covers').delete(id),
-  ]);
+  const stores = [
+    'books',
+    'files',
+    'covers',
+    'bookmarks',
+    'highlights',
+    'annotations',
+    'sessions',
+    'collections',
+  ] as const;
+  const tx = db.transaction(stores, 'readwrite');
+  await tx.objectStore('books').delete(id);
+  await tx.objectStore('files').delete(id);
+  await tx.objectStore('covers').delete(id);
+  for (const storeName of ['bookmarks', 'highlights', 'annotations', 'sessions'] as const) {
+    const records = await tx.objectStore(storeName).index('by-book').getAll(id);
+    await Promise.all(records.map((record) => tx.objectStore(storeName).delete(record.id)));
+  }
+  // Remove o livro das coleções sem apagar as coleções.
+  const collections = await tx.objectStore('collections').getAll();
+  await Promise.all(
+    collections
+      .filter((collection) => collection.bookIds.includes(id))
+      .map((collection) =>
+        tx.objectStore('collections').put(
+          {
+            ...collection,
+            bookIds: collection.bookIds.filter((bookId) => bookId !== id),
+            updatedAt: Date.now(),
+          },
+          collection.id,
+        ),
+      ),
+  );
   await tx.done;
 }
 
 export async function clearLibrary(): Promise<void> {
   const db = await getDatabase();
-  const tx = db.transaction(['books', 'files', 'covers'], 'readwrite');
-  await Promise.all([
-    tx.objectStore('books').clear(),
-    tx.objectStore('files').clear(),
-    tx.objectStore('covers').clear(),
-  ]);
+  const stores = [
+    'books',
+    'files',
+    'covers',
+    'bookmarks',
+    'highlights',
+    'annotations',
+    'sessions',
+    'collections',
+  ] as const;
+  const tx = db.transaction(stores, 'readwrite');
+  await Promise.all(stores.map((storeName) => tx.objectStore(storeName).clear()));
   await tx.done;
+}
+
+// ---------------------------------------------------------------------------
+// Marcadores, destaques, anotações, sessões, coleções e preferências globais
+// ---------------------------------------------------------------------------
+
+export async function listBookmarks(bookId: string): Promise<BookmarkRecord[]> {
+  const db = await getDatabase();
+  const items = await db.getAllFromIndex('bookmarks', 'by-book', bookId);
+  return items.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function saveBookmark(bookmark: BookmarkRecord): Promise<void> {
+  const db = await getDatabase();
+  await db.put('bookmarks', bookmark);
+}
+
+export async function deleteBookmark(id: string): Promise<void> {
+  const db = await getDatabase();
+  await db.delete('bookmarks', id);
+}
+
+export async function listHighlights(bookId: string): Promise<HighlightRecord[]> {
+  const db = await getDatabase();
+  const items = await db.getAllFromIndex('highlights', 'by-book', bookId);
+  return items.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function saveHighlight(highlight: HighlightRecord): Promise<void> {
+  const db = await getDatabase();
+  await db.put('highlights', highlight);
+}
+
+export async function deleteHighlight(id: string): Promise<void> {
+  const db = await getDatabase();
+  const tx = db.transaction(['highlights', 'annotations'], 'readwrite');
+  await tx.objectStore('highlights').delete(id);
+  const notes = await tx.objectStore('annotations').index('by-highlight').getAll(id);
+  await Promise.all(notes.map((note) => tx.objectStore('annotations').delete(note.id)));
+  await tx.done;
+}
+
+export async function listAnnotations(bookId: string): Promise<AnnotationRecord[]> {
+  const db = await getDatabase();
+  const items = await db.getAllFromIndex('annotations', 'by-book', bookId);
+  return items.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function saveAnnotation(annotation: AnnotationRecord): Promise<void> {
+  const db = await getDatabase();
+  await db.put('annotations', annotation);
+}
+
+export async function deleteAnnotation(id: string): Promise<void> {
+  const db = await getDatabase();
+  await db.delete('annotations', id);
+}
+
+export async function listReadingSessions(bookId: string): Promise<ReadingSessionRecord[]> {
+  const db = await getDatabase();
+  const items = await db.getAllFromIndex('sessions', 'by-book', bookId);
+  return items.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+export async function addReadingSession(session: ReadingSessionRecord): Promise<void> {
+  const db = await getDatabase();
+  await db.put('sessions', session);
+}
+
+export async function listCollections(): Promise<CollectionRecord[]> {
+  const db = await getDatabase();
+  const items = await db.getAll('collections');
+  return items.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+export async function saveCollection(collection: CollectionRecord): Promise<void> {
+  const db = await getDatabase();
+  await db.put('collections', collection);
+}
+
+export async function deleteCollection(id: string): Promise<void> {
+  const db = await getDatabase();
+  await db.delete('collections', id);
+}
+
+export async function getGlobalSettings(): Promise<GlobalReaderSettings> {
+  try {
+    const db = await getDatabase();
+    const stored = await db.get('settings', 'global');
+    return stored ? normalizeGlobalSettings(stored) : defaultGlobalSettings();
+  } catch {
+    return defaultGlobalSettings();
+  }
+}
+
+export async function saveGlobalSettings(settings: GlobalReaderSettings): Promise<GlobalReaderSettings> {
+  const normalized = normalizeGlobalSettings(settings);
+  const db = await getDatabase();
+  await db.put('settings', normalized, 'global');
+  return normalized;
 }
 
 export async function closeDatabase(): Promise<void> {

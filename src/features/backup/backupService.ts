@@ -4,18 +4,38 @@ import {
   getBook,
   getCoverBlob,
   getFileBlob,
+  getGlobalSettings,
+  listAnnotations,
+  listBookmarks,
   listBooks,
+  listCollections,
+  listHighlights,
+  listReadingSessions,
+  saveAnnotation,
   saveBook,
+  saveBookmark,
+  saveCollection,
+  saveGlobalSettings,
+  saveHighlight,
+  addReadingSession,
   updateBook,
 } from '../../db/database';
 import { hasPdfMagic, hasRarMagic, hasZipMagic } from '../../lib/magic';
-import { normalizePreferences } from '../../lib/preferences';
+import { normalizeGlobalSettings, normalizePreferences } from '../../lib/preferences';
 import { asBlobPart, clamp } from '../../lib/utils';
-import type {
-  BookFormat,
-  BookMetadata,
-  BookProgress,
-  BookRecord,
+import {
+  HIGHLIGHT_COLORS,
+  type AnnotationRecord,
+  type BookFormat,
+  type BookMetadata,
+  type BookProgress,
+  type BookRecord,
+  type BookmarkRecord,
+  type CollectionRecord,
+  type GlobalReaderSettings,
+  type HighlightColor,
+  type HighlightRecord,
+  type ReadingSessionRecord,
 } from '../../types';
 import { openCbzArchive } from '../comic/archive';
 import { sanitizeEpubBlob } from '../import/epub';
@@ -30,6 +50,13 @@ export interface BackupManifest {
   kind: 'full' | 'progress';
   exportedAt: string;
   books: BookRecord[];
+  /** Dados opcionais adicionados na versão 2 do banco (compatíveis com backups antigos). */
+  bookmarks?: BookmarkRecord[];
+  highlights?: HighlightRecord[];
+  annotations?: AnnotationRecord[];
+  collections?: CollectionRecord[];
+  sessions?: ReadingSessionRecord[];
+  settings?: GlobalReaderSettings;
 }
 
 export interface BackupResult {
@@ -155,7 +182,141 @@ function normalizeBackupBook(input: unknown): BookRecord {
   };
   if (author) book.author = author;
   if (lastOpenedAt) book.lastOpenedAt = lastOpenedAt;
+  if (input.favorite === true) book.favorite = true;
   return book;
+}
+
+function positiveTimestamp(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+function optionalText(value: unknown, maxLength: number): string | undefined {
+  const text = limitedString(value, maxLength).trim();
+  return text ? text : undefined;
+}
+
+function validId(value: unknown): string {
+  return typeof value === 'string' && ID_PATTERN.test(value) ? value : '';
+}
+
+function normalizeBookmark(input: unknown): BookmarkRecord | null {
+  if (!isRecord(input)) return null;
+  const id = validId(input.id);
+  const bookId = validId(input.bookId);
+  if (!id || !bookId) return null;
+  const now = Date.now();
+  const bookmark: BookmarkRecord = {
+    id,
+    bookId,
+    label: limitedString(input.label, 160).trim() || 'Marcador',
+    createdAt: positiveTimestamp(input.createdAt, now),
+    percentage: clamp(typeof input.percentage === 'number' && Number.isFinite(input.percentage) ? input.percentage : 0, 0, 1),
+  };
+  const note = optionalText(input.note, 2000);
+  if (note) bookmark.note = note;
+  if (typeof input.page === 'number' && Number.isFinite(input.page) && input.page >= 1) {
+    bookmark.page = Math.floor(input.page);
+  }
+  const cfi = optionalText(input.cfi, 4096);
+  if (cfi) bookmark.cfi = cfi;
+  const chapter = optionalText(input.chapter, 240);
+  if (chapter) bookmark.chapter = chapter;
+  if (!bookmark.cfi && bookmark.page === undefined) return null;
+  return bookmark;
+}
+
+function normalizeHighlight(input: unknown): HighlightRecord | null {
+  if (!isRecord(input)) return null;
+  const id = validId(input.id);
+  const bookId = validId(input.bookId);
+  if (!id || !bookId) return null;
+  const text = limitedString(input.text, 8000).trim();
+  if (!text) return null;
+  const now = Date.now();
+  const color =
+    typeof input.color === 'string' && input.color in HIGHLIGHT_COLORS
+      ? (input.color as HighlightColor)
+      : 'amarelo';
+  const createdAt = positiveTimestamp(input.createdAt, now);
+  const highlight: HighlightRecord = {
+    id,
+    bookId,
+    text,
+    color,
+    createdAt,
+    updatedAt: positiveTimestamp(input.updatedAt, createdAt),
+  };
+  const cfi = optionalText(input.cfi, 4096);
+  if (cfi) highlight.cfi = cfi;
+  if (typeof input.page === 'number' && Number.isFinite(input.page) && input.page >= 1) {
+    highlight.page = Math.floor(input.page);
+  }
+  const chapter = optionalText(input.chapter, 240);
+  if (chapter) highlight.chapter = chapter;
+  if (!highlight.cfi && highlight.page === undefined) return null;
+  return highlight;
+}
+
+function normalizeAnnotation(input: unknown): AnnotationRecord | null {
+  if (!isRecord(input)) return null;
+  const id = validId(input.id);
+  const bookId = validId(input.bookId);
+  const highlightId = validId(input.highlightId);
+  const text = limitedString(input.text, 8000).trim();
+  if (!id || !bookId || !highlightId || !text) return null;
+  const now = Date.now();
+  const createdAt = positiveTimestamp(input.createdAt, now);
+  return {
+    id,
+    bookId,
+    highlightId,
+    text,
+    createdAt,
+    updatedAt: positiveTimestamp(input.updatedAt, createdAt),
+  };
+}
+
+function normalizeSession(input: unknown): ReadingSessionRecord | null {
+  if (!isRecord(input)) return null;
+  const id = validId(input.id);
+  const bookId = validId(input.bookId);
+  if (!id || !bookId) return null;
+  const startedAt = positiveTimestamp(input.startedAt, 0);
+  const endedAt = positiveTimestamp(input.endedAt, 0);
+  if (!startedAt || !endedAt || endedAt < startedAt) return null;
+  const durationMs =
+    typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs >= 0
+      ? Math.min(Math.floor(input.durationMs), 7 * 24 * 60 * 60 * 1000)
+      : endedAt - startedAt;
+  return { id, bookId, startedAt, endedAt, durationMs };
+}
+
+function normalizeCollection(input: unknown): CollectionRecord | null {
+  if (!isRecord(input)) return null;
+  const id = validId(input.id);
+  const name = limitedString(input.name, 80).trim();
+  if (!id || !name) return null;
+  const rawIds = Array.isArray(input.bookIds) ? input.bookIds : [];
+  const bookIds = Array.from(new Set(rawIds.map(validId).filter(Boolean)));
+  const now = Date.now();
+  const createdAt = positiveTimestamp(input.createdAt, now);
+  return {
+    id,
+    name,
+    bookIds,
+    createdAt,
+    updatedAt: positiveTimestamp(input.updatedAt, createdAt),
+  };
+}
+
+function normalizeList<T>(input: unknown, normalizer: (value: unknown) => T | null): T[] {
+  if (!Array.isArray(input)) return [];
+  const result: T[] = [];
+  for (const item of input) {
+    const normalized = normalizer(item);
+    if (normalized) result.push(normalized);
+  }
+  return result;
 }
 
 function parseManifest(raw: unknown, expectedKind?: 'full' | 'progress'): BackupManifest {
@@ -174,13 +335,20 @@ function parseManifest(raw: unknown, expectedKind?: 'full' | 'progress'): Backup
     throw new ImportError('O conteúdo do backup não corresponde ao formato esperado.');
   }
   if (!Array.isArray(raw.books)) throw new ImportError('O backup não contém a lista de livros.');
-  return {
+  const manifest: BackupManifest = {
     app: 'estante',
     version: raw.version,
     kind: raw.kind,
     exportedAt: typeof raw.exportedAt === 'string' ? raw.exportedAt : new Date().toISOString(),
     books: raw.books as BookRecord[],
   };
+  if (Array.isArray(raw.bookmarks)) manifest.bookmarks = normalizeList(raw.bookmarks, normalizeBookmark);
+  if (Array.isArray(raw.highlights)) manifest.highlights = normalizeList(raw.highlights, normalizeHighlight);
+  if (Array.isArray(raw.annotations)) manifest.annotations = normalizeList(raw.annotations, normalizeAnnotation);
+  if (Array.isArray(raw.sessions)) manifest.sessions = normalizeList(raw.sessions, normalizeSession);
+  if (Array.isArray(raw.collections)) manifest.collections = normalizeList(raw.collections, normalizeCollection);
+  if (isRecord(raw.settings)) manifest.settings = normalizeGlobalSettings(raw.settings);
+  return manifest;
 }
 
 export async function buildFullBackup(
@@ -190,6 +358,10 @@ export async function buildFullBackup(
   const zip = new JSZip();
   const included: BookRecord[] = [];
   let missingFiles = 0;
+  const bookmarks: BookmarkRecord[] = [];
+  const highlights: HighlightRecord[] = [];
+  const annotations: AnnotationRecord[] = [];
+  const sessions: ReadingSessionRecord[] = [];
 
   for (let index = 0; index < books.length; index += 1) {
     const book = books[index];
@@ -199,6 +371,10 @@ export async function buildFullBackup(
       missingFiles += 1;
       continue;
     }
+    bookmarks.push(...(await listBookmarks(book.id)));
+    highlights.push(...(await listHighlights(book.id)));
+    annotations.push(...(await listAnnotations(book.id)));
+    sessions.push(...(await listReadingSessions(book.id)));
     const extension = EXT_BY_FORMAT[book.format];
     zip.file(`files/${book.id}.${extension}`, file, { compression: 'STORE', binary: true });
     const cover = await getCoverBlob(book.id);
@@ -214,12 +390,23 @@ export async function buildFullBackup(
     included.push(record);
   }
 
+  const collections = await listCollections();
+  const knownIds = new Set(included.map((book) => book.id));
   const manifest: BackupManifest = {
     app: BACKUP_APP,
     version: BACKUP_VERSION,
     kind: 'full',
     exportedAt: new Date().toISOString(),
     books: included,
+    bookmarks,
+    highlights,
+    annotations,
+    collections: collections.map((collection) => ({
+      ...collection,
+      bookIds: collection.bookIds.filter((id) => knownIds.has(id)),
+    })),
+    sessions,
+    settings: await getGlobalSettings(),
   };
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
 
@@ -366,6 +553,77 @@ async function restoreFull(
       summary.errors.push(`"${book.title}": ${error instanceof Error ? error.message : 'falha ao restaurar'}`);
     }
   }
+  // Restaura dados vinculados aos livros (marcadores, destaques, notas, sessões e coleções).
+  const existingBookIds = new Set<string>();
+  for (const rawBook of manifest.books) {
+    const id = isRecord(rawBook) ? validId(rawBook.id) : '';
+    if (id && (await getBook(id))) existingBookIds.add(id);
+  }
+
+  onProgress?.(0.96, 'Restaurando anotações e coleções');
+  const restoredHighlightIds = new Set<string>();
+  for (const bookmark of manifest.bookmarks ?? []) {
+    if (!existingBookIds.has(bookmark.bookId)) continue;
+    try {
+      await saveBookmark(bookmark);
+    } catch {
+      summary.errors.push(`Marcador "${bookmark.label}" não pôde ser restaurado.`);
+    }
+  }
+  for (const highlight of manifest.highlights ?? []) {
+    if (!existingBookIds.has(highlight.bookId)) continue;
+    try {
+      await saveHighlight(highlight);
+      restoredHighlightIds.add(highlight.id);
+    } catch {
+      summary.errors.push('Um destaque não pôde ser restaurado.');
+    }
+  }
+  for (const annotation of manifest.annotations ?? []) {
+    if (!existingBookIds.has(annotation.bookId) || !restoredHighlightIds.has(annotation.highlightId)) continue;
+    try {
+      await saveAnnotation(annotation);
+    } catch {
+      summary.errors.push('Uma anotação não pôde ser restaurada.');
+    }
+  }
+  for (const session of manifest.sessions ?? []) {
+    if (!existingBookIds.has(session.bookId)) continue;
+    try {
+      await addReadingSession(session);
+    } catch {
+      summary.errors.push('Uma sessão de leitura não pôde ser restaurada.');
+    }
+  }
+  if (manifest.collections) {
+    const existingCollections = await listCollections();
+    const byId = new Map(existingCollections.map((collection) => [collection.id, collection]));
+    for (const collection of manifest.collections) {
+      const bookIds = collection.bookIds.filter((id) => existingBookIds.has(id));
+      const existing = byId.get(collection.id);
+      try {
+        if (mode === 'merge' && existing) {
+          await saveCollection({
+            ...existing,
+            bookIds: Array.from(new Set([...existing.bookIds, ...bookIds])),
+            updatedAt: Math.max(existing.updatedAt, collection.updatedAt),
+          });
+        } else {
+          await saveCollection({ ...collection, bookIds });
+        }
+      } catch {
+        summary.errors.push(`A coleção "${collection.name}" não pôde ser restaurada.`);
+      }
+    }
+  }
+  if (mode === 'replace' && manifest.settings) {
+    try {
+      await saveGlobalSettings(manifest.settings);
+    } catch {
+      summary.errors.push('As configurações globais do leitor não puderam ser restauradas.');
+    }
+  }
+
   onProgress?.(1, 'Restauração concluída');
   return summary;
 }
@@ -401,6 +659,7 @@ async function restoreProgressOnly(
       progress: book.progress,
       preferences: book.preferences,
       lastOpenedAt: book.lastOpenedAt,
+      favorite: book.favorite ?? existing.favorite,
     });
     if (updated) {
       summary.restored += 1;

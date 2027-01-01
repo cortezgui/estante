@@ -5,16 +5,20 @@ import {
   Check,
   ChevronDown,
   Database,
+  FolderPlus,
   Moon,
   MoreVertical,
+  Pencil,
   Plus,
   Search,
   Share,
   ShieldCheck,
+  Star,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { BookFormat, BookRecord } from '../../types';
+import type { BookFormat, BookRecord, CollectionRecord } from '../../types';
 import { FORMAT_LABELS } from '../../types';
 import { formatDate, formatPercent } from '../../lib/utils';
 import { BookCover } from './BookCover';
@@ -27,6 +31,7 @@ import {
   progressFraction,
   type FormatFilter,
   type SortOption,
+  type StatusFilter,
 } from './libraryUtils';
 
 interface LibraryScreenProps {
@@ -39,6 +44,11 @@ interface LibraryScreenProps {
   onOpenDetails: (book: BookRecord) => void;
   onAddBook: () => void;
   onOpenData: (focus?: 'backup') => void;
+  collections: CollectionRecord[];
+  onToggleFavorite: (book: BookRecord) => void;
+  onCreateCollection: (name: string) => void;
+  onRenameCollection: (id: string, name: string) => void;
+  onDeleteCollection: (id: string) => void;
 }
 
 const INSTALL_TIP_KEY = 'estante-install-tip-dismissed';
@@ -71,11 +81,13 @@ function BookCard({
   coverUrl,
   onOpen,
   onDetails,
+  onToggleFavorite,
 }: {
   book: BookRecord;
   coverUrl?: string;
   onOpen: (book: BookRecord) => void;
   onDetails: (book: BookRecord) => void;
+  onToggleFavorite: (book: BookRecord) => void;
 }) {
   const fraction = progressFraction(book);
   const finished = isFinished(book);
@@ -116,6 +128,16 @@ function BookCard({
             <span style={{ width: `${Math.round(fraction * 100)}%` }} />
           </div>
         </div>
+      </button>
+      <button
+        type="button"
+        className={`book-favorite-btn ${book.favorite ? 'is-active' : ''}`}
+        onClick={() => onToggleFavorite(book)}
+        aria-label={book.favorite ? `Remover ${book.title} dos favoritos` : `Favoritar ${book.title}`}
+        aria-pressed={Boolean(book.favorite)}
+        data-testid="favorite-toggle"
+      >
+        <Star size={17} aria-hidden="true" fill={book.favorite ? 'currentColor' : 'none'} />
       </button>
       <button
         type="button"
@@ -256,6 +278,13 @@ function EmptyLibrary({ onAddBook, onRestore }: { onAddBook: () => void; onResto
   );
 }
 
+const STATUS_FILTERS: Array<{ value: StatusFilter; label: string }> = [
+  { value: 'all', label: 'Todos' },
+  { value: 'favorites', label: 'Favoritos' },
+  { value: 'inProgress', label: 'Em andamento' },
+  { value: 'finished', label: 'Concluídos' },
+];
+
 export function LibraryScreen({
   books,
   coverUrls,
@@ -266,13 +295,35 @@ export function LibraryScreen({
   onOpenDetails,
   onAddBook,
   onOpenData,
+  collections,
+  onToggleFavorite,
+  onCreateCollection,
+  onRenameCollection,
+  onDeleteCollection,
 }: LibraryScreenProps) {
   const [search, setSearch] = useState('');
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sort, setSort] = useState<SortOption>('recent');
   const [showInstallTip, setShowInstallTip] = useState<boolean>(() => isInstallTipVisible());
+  const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [newCollectionOpen, setNewCollectionOpen] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [renamingCollection, setRenamingCollection] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const filtering = search.trim().length > 0 || formatFilter !== 'all';
+  const activeCollection = useMemo(
+    () => (activeCollectionId ? collections.find((item) => item.id === activeCollectionId) ?? null : null),
+    [collections, activeCollectionId],
+  );
+  const collectionBookIds = useMemo(
+    () => (activeCollection ? new Set(activeCollection.bookIds) : null),
+    [activeCollection],
+  );
+
+  const filtering =
+    search.trim().length > 0 || formatFilter !== 'all' || statusFilter !== 'all' || activeCollection !== null;
 
   const continueBooks = useMemo(
     () =>
@@ -286,9 +337,41 @@ export function LibraryScreen({
     [books],
   );
   const visibleBooks = useMemo(
-    () => filterBooks(books, search, formatFilter, sort),
-    [books, search, formatFilter, sort],
+    () => filterBooks(books, search, formatFilter, sort, statusFilter, collectionBookIds),
+    [books, search, formatFilter, sort, statusFilter, collectionBookIds],
   );
+  const favoriteCount = useMemo(() => books.filter((book) => book.favorite).length, [books]);
+
+  const submitNewCollection = () => {
+    const name = newCollectionName.trim();
+    if (!name) return;
+    onCreateCollection(name);
+    setNewCollectionName('');
+    setNewCollectionOpen(false);
+  };
+
+  const selectCollection = (id: string | null) => {
+    setActiveCollectionId(id);
+    setRenamingCollection(false);
+    setConfirmDelete(false);
+    setRenameValue('');
+  };
+
+  const submitRenameCollection = () => {
+    if (!activeCollection) return;
+    const name = renameValue.trim();
+    if (!name) return;
+    onRenameCollection(activeCollection.id, name);
+    setRenamingCollection(false);
+    setRenameValue('');
+  };
+
+  const removeActiveCollection = () => {
+    if (!activeCollection) return;
+    onDeleteCollection(activeCollection.id);
+    setActiveCollectionId(null);
+    setConfirmDelete(false);
+  };
 
   const dismissInstallTip = () => {
     setShowInstallTip(false);
@@ -302,6 +385,8 @@ export function LibraryScreen({
   const clearFilters = () => {
     setSearch('');
     setFormatFilter('all');
+    setStatusFilter('all');
+    selectCollection(null);
   };
 
   const hasBooks = books.length > 0;
@@ -440,6 +525,175 @@ export function LibraryScreen({
               </div>
             </section>
 
+            <section className="library-extras" aria-label="Favoritos, status e coleções">
+              <div className="status-row">
+                <div className="status-chips" role="group" aria-label="Filtrar por status de leitura">
+                  {STATUS_FILTERS.map((item) => (
+                    <button
+                      key={item.value}
+                      type="button"
+                      className={`filter-chip status-chip ${statusFilter === item.value ? 'is-active' : ''}`}
+                      onClick={() => setStatusFilter(item.value)}
+                      aria-pressed={statusFilter === item.value}
+                    >
+                      {item.value === 'favorites' ? <Star size={14} aria-hidden="true" /> : null}
+                      {item.label}
+                      {item.value === 'favorites' && favoriteCount > 0 ? (
+                        <span className="chip-count">{favoriteCount}</span>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="collections-block">
+                <div className="collections-head">
+                  <span className="collections-label">Coleções</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-small"
+                    onClick={() => setNewCollectionOpen((value) => !value)}
+                    aria-expanded={newCollectionOpen}
+                    data-testid="new-collection-button"
+                  >
+                    <FolderPlus size={16} aria-hidden="true" />
+                    Nova coleção
+                  </button>
+                </div>
+
+                {newCollectionOpen ? (
+                  <form
+                    className="collection-form"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      submitNewCollection();
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={newCollectionName}
+                      onChange={(event) => setNewCollectionName(event.target.value)}
+                      placeholder="Nome da coleção"
+                      aria-label="Nome da nova coleção"
+                      maxLength={80}
+                      autoComplete="off"
+                      data-testid="collection-name-input"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-small"
+                      onClick={submitNewCollection}
+                      disabled={!newCollectionName.trim()}
+                    >
+                      Criar
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-small"
+                      onClick={() => {
+                        setNewCollectionOpen(false);
+                        setNewCollectionName('');
+                      }}
+                    >
+                      Cancelar
+                    </button>
+                  </form>
+                ) : null}
+
+                {collections.length > 0 ? (
+                  <div className="collection-chips" role="group" aria-label="Coleções personalizadas">
+                    {collections.map((collection) => {
+                      const active = collection.id === activeCollectionId;
+                      return (
+                        <button
+                          key={collection.id}
+                          type="button"
+                          className={`collection-chip ${active ? 'is-active' : ''}`}
+                          onClick={() => selectCollection(active ? null : collection.id)}
+                          aria-pressed={active}
+                        >
+                          {collection.name}
+                          <span className="chip-count">{collection.bookIds.length}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {activeCollection ? (
+                  <div className="collection-toolbar">
+                    {renamingCollection ? (
+                      <form
+                        className="collection-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          submitRenameCollection();
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={renameValue}
+                          onChange={(event) => setRenameValue(event.target.value)}
+                          aria-label="Novo nome da coleção"
+                          maxLength={80}
+                          autoComplete="off"
+                        />
+                        <button type="submit" className="btn btn-primary btn-small" disabled={!renameValue.trim()}>
+                          Salvar
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-small"
+                          onClick={() => setRenamingCollection(false)}
+                        >
+                          Cancelar
+                        </button>
+                      </form>
+                    ) : confirmDelete ? (
+                      <div className="collection-confirm">
+                        <span>Excluir a coleção “{activeCollection.name}”? Os livros não serão apagados.</span>
+                        <button type="button" className="btn btn-danger-ghost btn-small" onClick={removeActiveCollection}>
+                          Excluir coleção
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-small"
+                          onClick={() => setConfirmDelete(false)}
+                        >
+                          Manter
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="collection-active-label">
+                          Coleção: <strong>{activeCollection.name}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-small"
+                          onClick={() => {
+                            setRenameValue(activeCollection.name);
+                            setRenamingCollection(true);
+                          }}
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                          Renomear
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-small"
+                          onClick={() => setConfirmDelete(true)}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                          Excluir coleção
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            </section>
+
             {!filtering && continueBooks.length > 0 ? (
               <section className="shelf-section" aria-labelledby="continue-heading">
                 <div className="section-heading">
@@ -490,7 +744,11 @@ export function LibraryScreen({
                     <Search size={24} />
                   </span>
                   <h3>Nenhum livro encontrado</h3>
-                  <p>Tente outro termo de busca ou remova os filtros de formato.</p>
+                  <p>
+                    {activeCollection
+                      ? 'Esta coleção ainda não tem livros com esses filtros. Abra os detalhes de um livro para adicioná-lo à coleção.'
+                      : 'Tente outro termo de busca ou remova os filtros de formato e status.'}
+                  </p>
                   <button type="button" className="btn btn-secondary" onClick={clearFilters}>
                     Limpar busca e filtros
                   </button>
@@ -504,6 +762,7 @@ export function LibraryScreen({
                       coverUrl={coverUrls[book.id]}
                       onOpen={onOpenBook}
                       onDetails={onOpenDetails}
+                      onToggleFavorite={onToggleFavorite}
                     />
                   ))}
                 </div>

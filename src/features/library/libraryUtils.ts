@@ -3,6 +3,7 @@ import type { BookFormat, BookRecord } from '../../types';
 
 export type SortOption = 'recent' | 'title' | 'author' | 'lastOpened';
 export type FormatFilter = 'all' | BookFormat;
+export type StatusFilter = 'all' | 'favorites' | 'inProgress' | 'finished';
 
 export function isFinished(book: BookRecord): boolean {
   return book.progress.percentage >= 0.999;
@@ -55,10 +56,16 @@ export function filterBooks(
   search: string,
   format: FormatFilter,
   sort: SortOption,
+  status: StatusFilter = 'all',
+  collectionBookIds?: Set<string> | null,
 ): BookRecord[] {
   const query = normalizeSearch(search);
   const filtered = books.filter((book) => {
     if (format !== 'all' && book.format !== format) return false;
+    if (status === 'favorites' && !book.favorite) return false;
+    if (status === 'inProgress' && !isInProgress(book)) return false;
+    if (status === 'finished' && !isFinished(book)) return false;
+    if (collectionBookIds && !collectionBookIds.has(book.id)) return false;
     if (!query) return true;
     const haystack = normalizeSearch(`${book.title} ${book.author ?? ''} ${book.fileName}`);
     return haystack.includes(query);

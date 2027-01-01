@@ -1,44 +1,87 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
+  Bookmark,
   ChevronLeft,
   ChevronRight,
+  Eye,
   GalleryHorizontal,
   Maximize2,
   Minus,
   Plus,
   RotateCcw,
   Rows3,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { Spinner } from '../../components/Spinner';
-import { normalizeComicPreferences } from '../../lib/preferences';
-import { clamp, formatPercent } from '../../lib/utils';
-import type { BookRecord, BookProgress, ComicPreferences } from '../../types';
+import {
+  deleteBookmark,
+  listAnnotations,
+  listBookmarks,
+  listHighlights,
+  saveBookmark,
+} from '../../db/database';
+import {
+  resolveComicPreferences,
+  resolveEpubPreferences,
+  resolvePdfPreferences,
+} from '../../lib/preferences';
+import { clamp, createId, formatDuration, formatPercent } from '../../lib/utils';
+import type {
+  AnnotationRecord,
+  BookRecord,
+  BookProgress,
+  BookmarkRecord,
+  GestureSettings,
+  GlobalReaderSettings,
+  HighlightRecord,
+} from '../../types';
 import {
   openCbrArchive,
   openCbzArchive,
   type ComicArchive,
 } from '../comic/archive';
 import { describeError } from '../import/errors';
+import { ReaderNotesSheet, type ReaderHistoryEntry } from './ReaderNotesSheet';
+import { ReaderSettingsSheet } from './ReaderSettingsSheet';
 import { ReaderTopBar } from './ReaderTopBar';
+import { estimateRemainingMs } from './readingStats';
 import { useProgressSaver } from './useProgressSaver';
+import { useMotionPreference } from './useMotionPreference';
+import { useReaderGestures } from './useReaderGestures';
+import { useReadingSession } from './useReadingSession';
 
 interface ComicReaderProps {
   book: BookRecord;
   blob: Blob;
   onExit: () => void;
+  globalSettings: GlobalReaderSettings;
+  onUpdateGlobalSettings: (patch: Partial<GlobalReaderSettings>) => Promise<void> | void;
 }
+
+type ComicSettings = ReturnType<typeof resolveComicPreferences>;
+type ComicVariant =
+  | 'horizontal-contain'
+  | 'horizontal-width'
+  | 'horizontal-height'
+  | 'horizontal-original'
+  | 'vertical';
+type NotesTab = 'bookmarks' | 'highlights' | 'notes' | 'history' | 'stats';
 
 const ZOOM_MIN = 1;
 const ZOOM_MAX = 3;
 const ZOOM_STEP = 0.25;
+const SPREAD_MIN_WIDTH = 760;
+const DEFAULT_EPUB = resolveEpubPreferences(undefined);
+const DEFAULT_PDF = resolvePdfPreferences(undefined);
 
 interface ComicPageProps {
   archive: ComicArchive;
   index: number;
   total: number;
-  variant: 'horizontal-contain' | 'horizontal-width' | 'vertical';
+  variant: ComicVariant;
+  zoom: number;
   frameWidth?: number;
   frameHeight?: number;
   lazy?: boolean;
@@ -51,6 +94,7 @@ function ComicPage({
   index,
   total,
   variant,
+  zoom,
   frameWidth,
   frameHeight,
   lazy = false,
@@ -60,7 +104,8 @@ function ComicPage({
   const holderRef = useRef<HTMLDivElement | null>(null);
   const [near, setNear] = useState(!lazy);
   const [url, setUrl] = useState<string | null>(null);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(lazy ? 'loading' : 'loading');
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [natural, setNatural] = useState({ width: 0, height: 0 });
 
   useEffect(() => {
     if (!lazy) {
@@ -151,17 +196,39 @@ function ComicPage({
     style.height = `${Math.round(frameHeight)}px`;
   } else if (frameWidth) {
     style.width = `${Math.round(frameWidth)}px`;
+  } else if (frameHeight) {
+    style.height = `${Math.round(frameHeight)}px`;
+  }
+
+  const imgStyle: React.CSSProperties = {};
+  if (variant === 'horizontal-original' && natural.width > 0) {
+    imgStyle.width = `${Math.round(natural.width * zoom)}px`;
+    imgStyle.height = 'auto';
+    imgStyle.maxWidth = 'none';
   }
 
   return (
     <div
       ref={holderRef}
-      className={`comic-h-page ${variant === 'horizontal-contain' ? 'is-contain' : 'is-width'}`}
+      className={`comic-h-page is-${variant.replace('horizontal-', '')}`}
       style={style}
       data-testid="comic-page"
     >
       {status === 'ready' && url ? (
-        <img src={url} alt={alt} draggable={false} decoding="async" data-testid="comic-image" />
+        <img
+          src={url}
+          alt={alt}
+          draggable={false}
+          decoding="async"
+          style={imgStyle}
+          onLoad={(event) => {
+            const image = event.currentTarget;
+            if (image.naturalWidth && image.naturalHeight) {
+              setNatural({ width: image.naturalWidth, height: image.naturalHeight });
+            }
+          }}
+          data-testid="comic-image"
+        />
       ) : status === 'error' ? (
         <div className="comic-page-error comic-page-error-h" role="img" aria-label={alt}>
           <AlertCircle size={28} aria-hidden="true" />
@@ -176,8 +243,19 @@ function ComicPage({
   );
 }
 
-export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
-  const initialPrefs = useMemo(() => normalizeComicPreferences(book.preferences.comic), [book.preferences.comic]);
+export function ComicReader({
+  book,
+  blob,
+  onExit,
+  globalSettings,
+  onUpdateGlobalSettings,
+}: ComicReaderProps) {
+  const initialPrefs = useMemo(
+    () => resolveComicPreferences(book.preferences.comic ?? globalSettings.comic),
+    // As preferências iniciais são lidas uma única vez ao abrir o livro.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [book.id],
+  );
   const initialIndex = useMemo(() => {
     const saved = book.progress.currentPage;
     return typeof saved === 'number' && Number.isFinite(saved) && saved >= 1 ? Math.floor(saved) - 1 : 0;
@@ -186,15 +264,28 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
   const [archive, setArchive] = useState<ComicArchive | null>(null);
   const [totalPages, setTotalPages] = useState(0);
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
-  const [prefs, setPrefs] = useState<ComicPreferences>(initialPrefs);
+  const [prefs, setPrefs] = useState<ComicSettings>(initialPrefs);
+  useMotionPreference(prefs.animations);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const [gestures, setGestures] = useState<GestureSettings>(globalSettings.gestures);
+  const gesturesRef = useRef(gestures);
+  gesturesRef.current = gestures;
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState('Abrindo arquivo…');
   const [loadingProgress, setLoadingProgress] = useState<number | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [resumeNotice, setResumeNotice] = useState<number | null>(initialIndex > 0 ? initialIndex + 1 : null);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const [sheet, setSheet] = useState<'settings' | 'notes' | null>(null);
+  const [notesTab, setNotesTab] = useState<NotesTab>('bookmarks');
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
+  const [highlights, setHighlights] = useState<HighlightRecord[]>([]);
+  const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
+  const [history, setHistory] = useState<Array<{ index: number; label: string; detail: string }>>([]);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const archiveRef = useRef<ComicArchive | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
@@ -204,6 +295,7 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
   /** Página que deve permanecer alinhada enquanto o modo vertical assenta (imagens carregando). */
   const anchorRef = useRef<number | null>(null);
   const { schedule: scheduleSave } = useProgressSaver(book.id);
+  const session = useReadingSession(book.id);
 
   // Abre o arquivo CBZ/CBR.
   useEffect(() => {
@@ -260,6 +352,29 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
       archiveRef.current?.dispose();
       archiveRef.current = null;
     };
+  }, []);
+
+  // Dados de leitura do livro (marcadores, destaques e notas).
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([listBookmarks(book.id), listHighlights(book.id), listAnnotations(book.id)])
+      .then(([bookmarkList, highlightList, annotationList]) => {
+        if (cancelled) return;
+        setBookmarks(bookmarkList);
+        setHighlights(highlightList);
+        setAnnotations(annotationList);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id]);
+
+  // Tela cheia real quando suportada (iPhone Safari não expõe a API).
+  useEffect(() => {
+    const onChange = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
   // Mede a área disponível para o modo página a página.
@@ -382,6 +497,15 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
       updatedAt: Date.now(),
     };
     scheduleSave({ progress }, 250);
+    setHistory((previous) => {
+      if (previous[0]?.index === currentIndex) return previous;
+      const next = {
+        index: currentIndex,
+        label: `Página ${currentIndex + 1}`,
+        detail: formatPercent(clamp((currentIndex + 1) / totalPages, 0, 1)),
+      };
+      return [next, ...previous.filter((entry) => entry.index !== currentIndex)].slice(0, 20);
+    });
   }, [archive, currentIndex, totalPages, scheduleSave]);
 
   useEffect(() => {
@@ -390,14 +514,34 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
     return () => window.clearTimeout(timer);
   }, [resumeNotice]);
 
+  useEffect(() => {
+    if (actionError === null) return;
+    const timer = window.setTimeout(() => setActionError(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [actionError]);
+
   const updatePrefs = useCallback(
-    (patch: Partial<ComicPreferences>) => {
-      const next = normalizeComicPreferences({ ...prefsRef.current, ...patch });
+    (patch: Partial<ComicSettings>, delay = 150) => {
+      const next = resolveComicPreferences({ ...prefsRef.current, ...patch });
+      prefsRef.current = next;
       setPrefs(next);
-      scheduleSave({ preferences: { ...book.preferences, comic: next } }, 150);
+      scheduleSave({ preferences: { ...book.preferences, comic: next } }, delay);
     },
     [book.preferences, scheduleSave],
   );
+
+  const changeZoom = useCallback(
+    (nextZoom: number) => {
+      updatePrefs({ zoom: clamp(Math.round(nextZoom * 100) / 100, ZOOM_MIN, ZOOM_MAX) });
+    },
+    [updatePrefs],
+  );
+
+  const twoPageActive = useMemo(() => {
+    if (prefs.mode !== 'horizontal' || prefs.spread !== 'double') return false;
+    if (viewport.width < SPREAD_MIN_WIDTH || totalPages < 2) return false;
+    return true;
+  }, [prefs.mode, prefs.spread, totalPages, viewport.width]);
 
   const goToPage = useCallback(
     (next: number) => {
@@ -412,6 +556,8 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
     },
     [archive, scrollToPage],
   );
+
+  const stepSize = twoPageActive ? 2 : 1;
 
   // Detecta a página visível durante a rolagem vertical.
   const handleVerticalScroll = useCallback(() => {
@@ -458,48 +604,243 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
   // Atalhos de teclado no modo página a página.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (prefsRef.current.mode !== 'horizontal' || !archive) return;
+      if (sheet !== null) return;
       const target = event.target as HTMLElement | null;
       if (target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
       if (event.key === 'ArrowRight' || event.key === 'PageDown') {
         event.preventDefault();
-        goToPage(currentIndex + 1);
+        if (prefsRef.current.mode === 'vertical') goToPage(currentIndex + 1);
+        else goToPage(currentIndex + (twoPageActive ? 2 : 1));
       } else if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
         event.preventDefault();
-        goToPage(currentIndex - 1);
+        if (prefsRef.current.mode === 'vertical') goToPage(currentIndex - 1);
+        else goToPage(currentIndex - (twoPageActive ? 2 : 1));
       } else if (event.key === 'Home') {
         event.preventDefault();
         goToPage(0);
       } else if (event.key === 'End') {
         event.preventDefault();
-        goToPage(archive.pageCount - 1);
+        goToPage(totalPages > 0 ? totalPages - 1 : 0);
+      } else if (event.key === '+' || event.key === '=') {
+        event.preventDefault();
+        changeZoom(prefsRef.current.zoom + ZOOM_STEP);
+      } else if (event.key === '-' || event.key === '_') {
+        event.preventDefault();
+        changeZoom(prefsRef.current.zoom - ZOOM_STEP);
+      } else if (event.key === 'f' || event.key === 'F') {
+        event.preventDefault();
+        void toggleFullscreen();
+      } else if (event.key === 'h' || event.key === 'H') {
+        event.preventDefault();
+        setControlsVisible((value) => !value);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [archive, currentIndex, goToPage]);
+  }, [changeZoom, currentIndex, goToPage, sheet, totalPages, twoPageActive]);
 
-  const zoomOut = () => updatePrefs({ zoom: clamp(Math.round((prefs.zoom - ZOOM_STEP) * 100) / 100, ZOOM_MIN, ZOOM_MAX) });
-  const zoomIn = () => updatePrefs({ zoom: clamp(Math.round((prefs.zoom + ZOOM_STEP) * 100) / 100, ZOOM_MIN, ZOOM_MAX) });
-  const resetZoom = () => updatePrefs({ zoom: 1 });
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        return;
+      }
+      const element = document.documentElement;
+      if (typeof element.requestFullscreen === 'function') {
+        await element.requestFullscreen();
+        setControlsVisible(false);
+      } else {
+        // iPhone Safari não oferece tela cheia para elementos: modo imersivo.
+        setControlsVisible(false);
+      }
+    } catch {
+      setControlsVisible((value) => !value);
+    }
+  }, []);
+
+  const showControls = useCallback(() => setControlsVisible(true), []);
+
+  const handleSwipeNavigate = useCallback(
+    (direction: 'prev' | 'next') => {
+      if (!archive) return;
+      const step = prefsRef.current.mode === 'vertical' ? 1 : twoPageActive ? 2 : 1;
+      goToPage(currentIndex + (direction === 'next' ? step : -step));
+    },
+    [archive, currentIndex, goToPage, twoPageActive],
+  );
+
+  useReaderGestures(scrollRef, Boolean(archive && totalPages > 0), {
+    gestures,
+    zoom: prefs.zoom,
+    minZoom: ZOOM_MIN,
+    maxZoom: ZOOM_MAX,
+    zoomEnabled: true,
+    swipeEnabled: prefs.mode !== 'vertical',
+    tapNavigationEnabled: true,
+    onZoom: changeZoom,
+    onNavigate: handleSwipeNavigate,
+    onTapCenter: () => setControlsVisible((value) => !value),
+  });
+
+  const handleChangeGestures = useCallback(
+    (patch: Partial<GestureSettings>) => {
+      const next = { ...gesturesRef.current, ...patch };
+      gesturesRef.current = next;
+      setGestures(next);
+      void onUpdateGlobalSettings({ gestures: next });
+    },
+    [onUpdateGlobalSettings],
+  );
+
+  const zoomOut = () => changeZoom(prefs.zoom - ZOOM_STEP);
+  const zoomIn = () => changeZoom(prefs.zoom + ZOOM_STEP);
+  const resetZoom = () => changeZoom(1);
+
+  // --------------------------------------------------------------- Anotações
+  const refreshBookmarks = useCallback(async () => {
+    try {
+      setBookmarks(await listBookmarks(book.id));
+    } catch {
+      setActionError('Não foi possível carregar os marcadores.');
+    }
+  }, [book.id]);
 
   const percent = totalPages > 0 ? (currentIndex + 1) / totalPages : 0;
+  const remainingMs = useMemo(
+    () => estimateRemainingMs(percent, session.totalWithCurrentMs),
+    [percent, session.totalWithCurrentMs],
+  );
+
+  const handleAddBookmark = useCallback(
+    (input: { label: string; note?: string }) => {
+      const bookmark: BookmarkRecord = {
+        id: createId(),
+        bookId: book.id,
+        label: input.label,
+        ...(input.note ? { note: input.note } : {}),
+        createdAt: Date.now(),
+        page: currentIndex + 1,
+        percentage: totalPages > 0 ? clamp((currentIndex + 1) / totalPages, 0, 1) : 0,
+      };
+      setBookmarks((current) => [bookmark, ...current]);
+      void saveBookmark(bookmark).then(refreshBookmarks).catch(() => setActionError('Não foi possível salvar o marcador.'));
+    },
+    [book.id, currentIndex, refreshBookmarks, totalPages],
+  );
+
+  const handleDeleteBookmark = useCallback(
+    (id: string) => {
+      setBookmarks((current) => current.filter((item) => item.id !== id));
+      void deleteBookmark(id).catch(() => setActionError('Não foi possível excluir o marcador.'));
+    },
+    [],
+  );
+
+  const handleGoToBookmark = useCallback(
+    (bookmark: BookmarkRecord) => {
+      if (typeof bookmark.page === 'number') goToPage(bookmark.page - 1);
+    },
+    [goToPage],
+  );
+
+  const handleGoToHighlight = useCallback(
+    (highlight: HighlightRecord) => {
+      if (typeof highlight.page === 'number') goToPage(highlight.page - 1);
+    },
+    [goToPage],
+  );
+
+  const handleGoToHistory = useCallback(
+    (id: string) => {
+      const index = Number(id);
+      if (Number.isInteger(index)) goToPage(index);
+    },
+    [goToPage],
+  );
+
+  // Quadrinhos são imagens: destaques e anotações de texto não se aplicam.
+  const noop = useCallback(() => undefined, []);
+
   const archiveReady = Boolean(archive && totalPages > 0);
   const isVertical = prefs.mode === 'vertical';
-  const padding = 24;
-  const availableWidth = Math.max(100, viewport.width - padding);
-  const availableHeight = Math.max(100, viewport.height - padding);
-  const frameWidth = availableWidth * prefs.zoom;
-  const frameHeight = prefs.fit === 'contain' ? availableHeight * prefs.zoom : undefined;
+  const margin = prefs.margin;
+  const gap = prefs.pageGap;
+  const availableWidth = Math.max(100, viewport.width - margin * 2 - (twoPageActive ? gap : 0));
+  const availableHeight = Math.max(100, viewport.height - margin * 2);
+  const slotWidth = twoPageActive ? (availableWidth - gap) / 2 : availableWidth;
+  let frameWidth: number | undefined;
+  let frameHeight: number | undefined;
+  if (prefs.fit === 'contain') {
+    frameWidth = slotWidth * prefs.zoom;
+    frameHeight = availableHeight * prefs.zoom;
+  } else if (prefs.fit === 'width') {
+    frameWidth = slotWidth * prefs.zoom;
+  } else if (prefs.fit === 'height') {
+    frameHeight = availableHeight * prefs.zoom;
+  }
+  const horizontalVariant: ComicVariant =
+    prefs.fit === 'contain'
+      ? 'horizontal-contain'
+      : prefs.fit === 'width'
+        ? 'horizontal-width'
+        : prefs.fit === 'height'
+          ? 'horizontal-height'
+          : 'horizontal-original';
+  const secondaryIndex = twoPageActive && currentIndex + 1 < totalPages ? currentIndex + 1 : null;
   const formatLabel = book.format.toUpperCase();
+  const pageLabel = secondaryIndex !== null
+    ? `Página ${currentIndex + 1}–${secondaryIndex + 1} de ${totalPages}`
+    : `Página ${currentIndex + 1} de ${totalPages}`;
+
+  const historyEntries: ReaderHistoryEntry[] = useMemo(
+    () => history.map((entry) => ({ id: String(entry.index), label: entry.label, detail: entry.detail })),
+    [history],
+  );
 
   return (
-    <div className="reader-shell comic-reader" data-testid="comic-reader">
-      <ReaderTopBar
-        title={book.title}
-        subtitle={`${formatLabel} · Quadrinhos${totalPages > 0 ? ` · ${totalPages} páginas` : ''}`}
-        onBack={onExit}
-      />
+    <div
+      className={`reader-shell comic-reader ${controlsVisible ? '' : 'controls-hidden'}`}
+      data-testid="comic-reader"
+    >
+      {controlsVisible ? (
+        <ReaderTopBar
+          title={book.title}
+          subtitle={`${formatLabel} · Quadrinhos${totalPages > 0 ? ` · ${totalPages} páginas` : ''}`}
+          onBack={onExit}
+          actions={
+            <>
+              <button
+                type="button"
+                className="reader-icon-btn"
+                onClick={() => {
+                  setNotesTab('bookmarks');
+                  setSheet('notes');
+                }}
+                disabled={!archiveReady}
+                aria-label="Marcadores e notas"
+                title="Marcadores e notas"
+                data-testid="comic-notes-button"
+              >
+                <Bookmark size={20} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="reader-icon-btn"
+                onClick={() => setSheet('settings')}
+                disabled={!archiveReady}
+                aria-label="Aparência e ajustes"
+                title="Aparência e ajustes"
+                data-testid="comic-settings-button"
+              >
+                <SlidersHorizontal size={20} aria-hidden="true" />
+              </button>
+            </>
+          }
+        />
+      ) : null}
+      <div className="reader-progress-top" aria-hidden="true">
+        <span style={{ width: `${Math.round(percent * 100)}%` }} />
+      </div>
 
       <main className="reader-main comic-main" ref={mainRef}>
         {loadError ? (
@@ -536,48 +877,74 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
               </p>
             ) : null}
           </div>
-        ) : isVertical ? (
+        ) : (
           <div
-            className="comic-scroll comic-vertical-scroll"
+            className={`comic-scroll ${isVertical ? 'comic-vertical-scroll' : 'comic-horizontal-scroll'}`}
             ref={scrollRef}
             onScroll={handleVerticalScroll}
-            data-testid="comic-vertical-scroll"
+            data-testid={isVertical ? 'comic-vertical-scroll' : 'comic-horizontal-scroll'}
+            style={{ ['--comic-gap' as string]: `${gap}px` }}
           >
-            <div
-              className="comic-vertical-strip"
-              style={{ '--comic-zoom': String(prefs.zoom) } as React.CSSProperties}
-            >
-              {archive.pageNames.map((_, index) => (
-                <ComicPage
-                  key={`v-${index}`}
-                  archive={archive}
-                  index={index}
-                  total={totalPages}
-                  variant="vertical"
-                  lazy
-                  scrollRootRef={scrollRef}
-                  slotRef={(element) => {
-                    slotRefs.current[index] = element;
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div className="comic-scroll comic-horizontal-scroll" ref={scrollRef} data-testid="comic-horizontal-scroll">
-            <div className="comic-horizontal-stage">
-              {viewport.width > 0 ? (
-                <ComicPage
-                  key={`h-${currentIndex}-${prefs.fit}`}
-                  archive={archive}
-                  index={currentIndex}
-                  total={totalPages}
-                  variant={prefs.fit === 'contain' ? 'horizontal-contain' : 'horizontal-width'}
-                  frameWidth={frameWidth}
-                  frameHeight={frameHeight}
-                />
-              ) : null}
-            </div>
+            {isVertical ? (
+              <div
+                className="comic-vertical-strip"
+                style={
+                  {
+                    '--comic-zoom': String(prefs.zoom),
+                    gap: `${gap}px`,
+                    padding: `${margin}px ${margin}px 28px`,
+                  } as React.CSSProperties
+                }
+              >
+                {archive.pageNames.map((_, index) => (
+                  <ComicPage
+                    key={`v-${index}`}
+                    archive={archive}
+                    index={index}
+                    total={totalPages}
+                    variant="vertical"
+                    zoom={prefs.zoom}
+                    lazy
+                    scrollRootRef={scrollRef}
+                    slotRef={(element) => {
+                      slotRefs.current[index] = element;
+                    }}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div
+                className={`comic-horizontal-stage ${twoPageActive ? 'is-spread' : ''}`}
+                style={{ padding: `${margin}px 12px`, gap: `${gap}px` }}
+              >
+                {viewport.width > 0 ? (
+                  <>
+                    <ComicPage
+                      key={`h-${currentIndex}-${prefs.fit}-${prefs.zoom}`}
+                      archive={archive}
+                      index={currentIndex}
+                      total={totalPages}
+                      variant={horizontalVariant}
+                      zoom={prefs.zoom}
+                      frameWidth={frameWidth}
+                      frameHeight={frameHeight}
+                    />
+                    {secondaryIndex !== null ? (
+                      <ComicPage
+                        key={`h2-${secondaryIndex}-${prefs.fit}-${prefs.zoom}`}
+                        archive={archive}
+                        index={secondaryIndex}
+                        total={totalPages}
+                        variant={horizontalVariant}
+                        zoom={prefs.zoom}
+                        frameWidth={frameWidth}
+                        frameHeight={frameHeight}
+                      />
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            )}
           </div>
         )}
 
@@ -587,9 +954,22 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
             Retomado da página {resumeNotice}
           </div>
         ) : null}
+
+        {actionError ? (
+          <div className="reader-notice is-error" role="alert">
+            <AlertCircle size={15} aria-hidden="true" />
+            {actionError}
+          </div>
+        ) : null}
       </main>
 
-      {archiveReady ? (
+      {archiveReady && !controlsVisible ? (
+        <button type="button" className="reader-show-controls" onClick={showControls} aria-label="Mostrar controles">
+          <Eye size={18} aria-hidden="true" />
+        </button>
+      ) : null}
+
+      {archiveReady && controlsVisible ? (
         <footer className="reader-bottombar">
           <div className="reader-control-row">
             <div className="segmented-control compact" role="group" aria-label="Modo de leitura">
@@ -673,7 +1053,7 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
             <button
               type="button"
               className="reader-icon-btn"
-              onClick={() => goToPage(currentIndex - 1)}
+              onClick={() => goToPage(currentIndex - stepSize)}
               disabled={currentIndex <= 0}
               aria-label="Página anterior"
             >
@@ -681,10 +1061,11 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
             </button>
             <div className="page-slider-wrap">
               <div className="page-slider-label">
-                <span data-testid="comic-page-label">
-                  Página {currentIndex + 1} de {totalPages}
+                <span data-testid="comic-page-label">{pageLabel}</span>
+                <span>
+                  {formatPercent(percent)}
+                  {remainingMs !== null ? ` · ~${formatDuration(remainingMs)} restantes` : ''}
                 </span>
-                <span>{formatPercent(percent)}</span>
               </div>
               <input
                 type="range"
@@ -700,7 +1081,7 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
             <button
               type="button"
               className="reader-icon-btn"
-              onClick={() => goToPage(currentIndex + 1)}
+              onClick={() => goToPage(currentIndex + stepSize)}
               disabled={currentIndex >= totalPages - 1}
               aria-label="Próxima página"
               data-testid="comic-next"
@@ -710,6 +1091,54 @@ export function ComicReader({ book, blob, onExit }: ComicReaderProps) {
           </div>
         </footer>
       ) : null}
+
+      <ReaderSettingsSheet
+        open={sheet === 'settings'}
+        onClose={() => setSheet(null)}
+        format={book.format}
+        epub={DEFAULT_EPUB}
+        pdf={DEFAULT_PDF}
+        comic={prefs}
+        gestures={gestures}
+        viewportWidth={viewport.width || window.innerWidth}
+        fullscreen={fullscreen}
+        onChangeEpub={() => undefined}
+        onChangePdf={() => undefined}
+        onChangeComic={(patch) => updatePrefs(patch)}
+        onChangeGestures={handleChangeGestures}
+        onResetDefaults={() => updatePrefs(resolveComicPreferences(undefined))}
+        onSaveGlobal={() => void onUpdateGlobalSettings({ comic: prefsRef.current })}
+        onToggleFullscreen={() => void toggleFullscreen()}
+        onHideControls={() => {
+          setSheet(null);
+          setControlsVisible(false);
+        }}
+      />
+
+      <ReaderNotesSheet
+        open={sheet === 'notes'}
+        initialTab={notesTab}
+        onClose={() => setSheet(null)}
+        format={book.format}
+        currentLabel={`Página ${currentIndex + 1}`}
+        currentPercent={percent}
+        canHighlight={false}
+        bookmarks={bookmarks}
+        highlights={highlights}
+        annotations={annotations}
+        session={session}
+        remainingMs={remainingMs}
+        history={historyEntries}
+        onGoToHistory={handleGoToHistory}
+        onAddBookmark={handleAddBookmark}
+        onDeleteBookmark={handleDeleteBookmark}
+        onGoToBookmark={handleGoToBookmark}
+        onGoToHighlight={handleGoToHighlight}
+        onDeleteHighlight={noop}
+        onAddAnnotation={noop}
+        onUpdateAnnotation={noop}
+        onDeleteAnnotation={noop}
+      />
     </div>
   );
 }

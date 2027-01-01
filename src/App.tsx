@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, CloudOff, RefreshCw, UploadCloud } from 'lucide-react';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { Spinner } from './components/Spinner';
@@ -6,9 +6,14 @@ import { ToastViewport } from './components/ToastViewport';
 import {
   deleteBook,
   getFileBlob,
+  getGlobalSettings,
   listBooks,
+  listCollections,
   requestPersistentStorage,
   resetBookProgress,
+  saveCollection,
+  deleteCollection as deleteCollectionRecord,
+  saveGlobalSettings,
   updateBook,
 } from './db/database';
 import { DataSheet } from './features/data/DataSheet';
@@ -25,8 +30,16 @@ import { useCoverUrls } from './hooks/useCoverUrls';
 import { useOnline } from './hooks/useOnline';
 import { useTheme } from './hooks/useTheme';
 import { createId, downloadBlob, formatBytes, isStandaloneMode } from './lib/utils';
+import { defaultGlobalSettings, normalizeGlobalSettings } from './lib/preferences';
 import { UpdatePrompt } from './pwa/UpdatePrompt';
-import type { BookRecord, ImportQueueItem, ToastMessage, ToastTone } from './types';
+import type {
+  BookRecord,
+  CollectionRecord,
+  GlobalReaderSettings,
+  ImportQueueItem,
+  ToastMessage,
+  ToastTone,
+} from './types';
 
 interface ReaderSession {
   book: BookRecord;
@@ -61,6 +74,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [coverRevision, setCoverRevision] = useState(0);
+  const [collections, setCollections] = useState<CollectionRecord[]>([]);
+  const [globalSettings, setGlobalSettings] = useState<GlobalReaderSettings>(() => defaultGlobalSettings());
 
   const [reader, setReader] = useState<ReaderSession | null>(null);
   const readerRef = useRef<ReaderSession | null>(null);
@@ -146,6 +161,127 @@ export default function App() {
   useEffect(() => {
     void refreshBooks();
   }, [refreshBooks]);
+
+  const refreshCollections = useCallback(async () => {
+    try {
+      setCollections(await listCollections());
+    } catch {
+      // As coleções são complementares; a biblioteca continua funcionando sem elas.
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getGlobalSettings()
+      .then((settings) => {
+        if (!cancelled) setGlobalSettings(normalizeGlobalSettings(settings));
+      })
+      .catch(() => undefined);
+    void listCollections()
+      .then((list) => {
+        if (!cancelled) setCollections(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const updateGlobalSettings = useCallback(async (patch: Partial<GlobalReaderSettings>) => {
+    setGlobalSettings((current) => {
+      const next = normalizeGlobalSettings({ ...current, ...patch });
+      void saveGlobalSettings(next).catch(() => undefined);
+      return next;
+    });
+  }, []);
+
+  const handleToggleFavorite = useCallback(
+    async (book: BookRecord) => {
+      const nextFavorite = !book.favorite;
+      try {
+        const updated = await updateBook(book.id, { favorite: nextFavorite });
+        if (updated) {
+          setBooks((current) => current.map((item) => (item.id === book.id ? updated : item)));
+        }
+        notify(nextFavorite ? `"${book.title}" adicionado aos favoritos.` : `"${book.title}" removido dos favoritos.`, 'success', 3000);
+      } catch {
+        notify('Não foi possível atualizar os favoritos. Tente novamente.', 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleCreateCollection = useCallback(
+    async (name: string, bookId?: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const now = Date.now();
+      const collection: CollectionRecord = {
+        id: createId(),
+        name: trimmed.slice(0, 80),
+        bookIds: bookId ? [bookId] : [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      try {
+        await saveCollection(collection);
+        setCollections((current) => [...current, collection]);
+        notify(`Coleção "${collection.name}" criada.`, 'success', 3000);
+      } catch {
+        notify('Não foi possível criar a coleção. Tente novamente.', 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleRenameCollection = useCallback(
+    async (id: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const target = collections.find((item) => item.id === id);
+      if (!target) return;
+      const updated: CollectionRecord = { ...target, name: trimmed.slice(0, 80), updatedAt: Date.now() };
+      try {
+        await saveCollection(updated);
+        setCollections((current) => current.map((item) => (item.id === id ? updated : item)));
+      } catch {
+        notify('Não foi possível renomear a coleção. Tente novamente.', 'error');
+      }
+    },
+    [collections, notify],
+  );
+
+  const handleDeleteCollection = useCallback(
+    async (id: string) => {
+      try {
+        await deleteCollectionRecord(id);
+        setCollections((current) => current.filter((item) => item.id !== id));
+      } catch {
+        notify('Não foi possível excluir a coleção. Tente novamente.', 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleToggleBookInCollection = useCallback(
+    async (collectionId: string, bookId: string) => {
+      const target = collections.find((item) => item.id === collectionId);
+      if (!target) return;
+      const has = target.bookIds.includes(bookId);
+      const updated: CollectionRecord = {
+        ...target,
+        bookIds: has ? target.bookIds.filter((id) => id !== bookId) : [...target.bookIds, bookId],
+        updatedAt: Date.now(),
+      };
+      try {
+        await saveCollection(updated);
+        setCollections((current) => current.map((item) => (item.id === collectionId ? updated : item)));
+      } catch {
+        notify('Não foi possível atualizar a coleção. Tente novamente.', 'error');
+      }
+    },
+    [collections, notify],
+  );
 
   // Enquanto o leitor está aberto, a biblioteca atrás não deve rolar.
   useEffect(() => {
@@ -435,6 +571,7 @@ export default function App() {
         const { book } = confirm;
         await deleteBook(book.id);
         setBooks((current) => current.filter((item) => item.id !== book.id));
+        void refreshCollections();
         if (detailsBookId === book.id) setDetailsBookId(null);
         setConfirm(null);
         notify(`"${book.title}" foi excluído da sua estante.`, 'success', 5000);
@@ -461,7 +598,7 @@ export default function App() {
     } finally {
       setConfirmBusy(false);
     }
-  }, [confirm, confirmBusy, detailsBookId, notify, refreshBooks]);
+  }, [confirm, confirmBusy, detailsBookId, notify, refreshBooks, refreshCollections]);
 
   const handleLibraryChanged = useCallback(
     async (resetCovers = false) => {
@@ -489,10 +626,17 @@ export default function App() {
   const readerNode = useMemo(() => {
     if (!reader) return null;
     const { book, blob } = reader;
-    if (book.format === 'pdf') return <PdfReader key={book.id} book={book} blob={blob} onExit={requestCloseReader} />;
-    if (book.format === 'epub') return <EpubReader key={book.id} book={book} blob={blob} onExit={requestCloseReader} />;
-    return <ComicReader key={book.id} book={book} blob={blob} onExit={requestCloseReader} />;
-  }, [reader, requestCloseReader]);
+    const shared = {
+      book,
+      blob,
+      onExit: requestCloseReader,
+      globalSettings,
+      onUpdateGlobalSettings: updateGlobalSettings,
+    };
+    if (book.format === 'pdf') return <PdfReader key={book.id} {...shared} />;
+    if (book.format === 'epub') return <EpubReader key={book.id} {...shared} />;
+    return <ComicReader key={book.id} {...shared} />;
+  }, [reader, requestCloseReader, globalSettings, updateGlobalSettings]);
 
   // ------------------------------------------------------------------ Render
   return (
@@ -508,6 +652,11 @@ export default function App() {
           onOpenDetails={(book) => setDetailsBookId(book.id)}
           onAddBook={handleAddBook}
           onOpenData={openDataSheet}
+          collections={collections}
+          onToggleFavorite={(book) => void handleToggleFavorite(book)}
+          onCreateCollection={(name) => void handleCreateCollection(name)}
+          onRenameCollection={(id, name) => void handleRenameCollection(id, name)}
+          onDeleteCollection={(id) => void handleDeleteCollection(id)}
         />
 
         {storageError ? (
@@ -561,6 +710,12 @@ export default function App() {
           onRestart={(book) => setConfirm({ kind: 'restart', book })}
           onDownload={(book) => void handleDownloadBook(book)}
           onDelete={(book) => setConfirm({ kind: 'delete', book })}
+          collections={collections}
+          onToggleFavorite={(book) => void handleToggleFavorite(book)}
+          onCreateCollection={(name, bookId) => void handleCreateCollection(name, bookId)}
+          onToggleBookInCollection={(collectionId, bookId) =>
+            void handleToggleBookInCollection(collectionId, bookId)
+          }
         />
       ) : null}
 

@@ -16,17 +16,18 @@ export function useCoverUrls(books: BookRecord[], revision: number): Record<stri
   booksRef.current = books;
 
   useEffect(() => {
+    let changed = false;
     if (revisionRef.current !== revision) {
       generationRef.current += 1;
       for (const url of Object.values(urlsRef.current)) URL.revokeObjectURL(url);
       urlsRef.current = {};
       attemptedRef.current = new Set();
       revisionRef.current = revision;
+      changed = true;
     }
     const generation = generationRef.current;
 
     const activeIds = new Set(books.map((book) => book.id));
-    let changed = false;
     for (const [id, url] of Object.entries(urlsRef.current)) {
       if (!activeIds.has(id)) {
         URL.revokeObjectURL(url);
@@ -78,5 +79,8 @@ export function useCoverUrls(books: BookRecord[], revision: number): Record<stri
     };
   }, []);
 
+  // Enquanto a nova revisão não foi processada, não reutiliza URLs antigas (por exemplo,
+  // após restaurar um backup que preserva o id do livro e sua capa).
+  if (revisionRef.current !== revision) return {};
   return urls;
 }
