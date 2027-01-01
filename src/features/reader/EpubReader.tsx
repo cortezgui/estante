@@ -72,6 +72,17 @@ interface FlatTocItem {
   key: string;
 }
 
+interface EpubPinchState {
+  startDistance: number;
+  startFont: number;
+  lastRatio: number;
+  anchorCfi: string | null;
+  appliedFont: number;
+  liveChanged: boolean;
+  pendingFont: number | null;
+  rafId: number | null;
+}
+
 type SheetKind = 'toc' | 'settings' | 'notes' | null;
 type NotesTab = 'bookmarks' | 'highlights' | 'notes' | 'history' | 'stats';
 
@@ -330,6 +341,24 @@ function contentWindow(contents: Contents): Window | null {
   }
 }
 
+function loadedContents(rendition: Rendition): Contents[] {
+  try {
+    const raw = rendition.getContents() as unknown;
+    return Array.isArray(raw) ? (raw as Contents[]) : raw ? [raw as Contents] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Converte o fator da pinça em um tamanho de fonte discreto (múltiplo do passo
+ * do leitor). O encaixe no passo já funciona como zona morta natural contra
+ * micro-oscilações dos dedos.
+ */
+function pinchFontFor(startFont: number, ratio: number): number {
+  return clamp(Math.round((startFont * ratio) / FONT_SIZES.step) * FONT_SIZES.step, FONT_SIZES.min, FONT_SIZES.max);
+}
+
 export function EpubReader({
   book,
   blob,
@@ -399,7 +428,7 @@ export function EpubReader({
   const ignoreClickUntilRef = useRef(0);
   const lastTapRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; time: number; interactive: boolean } | null>(null);
-  const pinchRef = useRef<{ startDistance: number; startFont: number; lastRatio: number } | null>(null);
+  const pinchRef = useRef<EpubPinchState | null>(null);
   const appliedHighlightsRef = useRef<Set<string>>(new Set());
   const appliedFlowRef = useRef<string>('');
   const appliedSpreadRef = useRef<string>('');
@@ -410,12 +439,14 @@ export function EpubReader({
     touchStart: (event: TouchEvent) => void;
     touchMove: (event: TouchEvent) => void;
     touchEnd: (event: TouchEvent) => void;
+    touchCancel: () => void;
     selected: (cfiRange: string, contents: Contents) => void;
   }>({
     click: () => undefined,
     touchStart: () => undefined,
     touchMove: () => undefined,
     touchEnd: () => undefined,
+    touchCancel: () => undefined,
     selected: () => undefined,
   });
 
@@ -492,6 +523,20 @@ export function EpubReader({
     [book.metadata.chapterCount, spineLength],
   );
 
+  const pushCssToContents = useCallback((next: ReturnType<typeof resolveEpubPreferences>) => {
+    const rendition = renditionRef.current;
+    if (!rendition) return;
+    const css = buildEpubCss(next);
+    for (const content of loadedContents(rendition)) {
+      try {
+        content.addStylesheetCss(css, 'estante-reader');
+        (content as unknown as { expand?: () => void }).expand?.();
+      } catch {
+        // Conteúdo pode ter sido descarregado enquanto o usuário ajusta.
+      }
+    }
+  }, []);
+
   const applyPreferences = useCallback(
     (patch: Partial<ReturnType<typeof resolveEpubPreferences>>) => {
       const next = resolveEpubPreferences({ ...prefsRef.current, ...patch });
@@ -504,22 +549,7 @@ export function EpubReader({
       if (!rendition) return;
 
       // Atualiza o CSS imediatamente nos documentos já carregados.
-      const css = buildEpubCss(next);
-      let contents: Contents[] = [];
-      try {
-        const raw = rendition.getContents() as unknown;
-        contents = Array.isArray(raw) ? (raw as Contents[]) : raw ? [raw as Contents] : [];
-      } catch {
-        contents = [];
-      }
-      for (const content of contents) {
-        try {
-          void content.addStylesheetCss(css, 'estante-reader');
-          (content as unknown as { expand?: () => void }).expand?.();
-        } catch {
-          // Conteúdo pode ter sido descarregado enquanto o usuário ajusta.
-        }
-      }
+      pushCssToContents(next);
 
       const structural =
         next.layout !== previous.layout ||
@@ -548,7 +578,7 @@ export function EpubReader({
         );
       }
     },
-    [book.preferences, scheduleSave],
+    [book.preferences, pushCssToContents, scheduleSave],
   );
 
   // Mantém o fluxo (paginação/rolagem) e o spread (1/2 páginas) sincronizados.
@@ -744,8 +774,7 @@ export function EpubReader({
               { passive: true },
             );
             doc.addEventListener('touchcancel', () => {
-              touchStartRef.current = null;
-              pinchRef.current = null;
+              interactionsRef.current.touchCancel();
             });
           } catch {
             // Documento em sandbox restrito: os botões continuam funcionando.
@@ -851,9 +880,14 @@ export function EpubReader({
       if (anchorTimerRef.current !== null) window.clearTimeout(anchorTimerRef.current);
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
       if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
+      if (pinchRef.current?.rafId !== null && pinchRef.current?.rafId !== undefined) {
+        window.cancelAnimationFrame(pinchRef.current.rafId);
+      }
       anchorTimerRef.current = null;
       resizeTimerRef.current = null;
       tapTimerRef.current = null;
+      pinchRef.current = null;
+      touchStartRef.current = null;
       // Arma antes de destruir: a rejeição pendente chega depois, de forma assíncrona.
       armEpubTeardownGuard();
       try {
@@ -999,16 +1033,28 @@ export function EpubReader({
   const handleContentTouchStart = useCallback((event: TouchEvent) => {
     const touches = event.touches;
     if (touches.length >= 2) {
-      const dx = touches[0].clientX - touches[1].clientX;
-      const dy = touches[0].clientY - touches[1].clientY;
-      const distance = Math.hypot(dx, dy);
-      if (gesturesRef.current.enabled && gesturesRef.current.pinchZoom && distance > 10) {
-        pinchRef.current = {
-          startDistance: distance,
-          startFont: prefsRef.current.fontSize,
-          lastRatio: 1,
-        };
+      if (!pinchRef.current) {
+        const dx = touches[0].clientX - touches[1].clientX;
+        const dy = touches[0].clientY - touches[1].clientY;
+        const distance = Math.hypot(dx, dy);
         touchStartRef.current = null;
+        if (tapTimerRef.current !== null) {
+          window.clearTimeout(tapTimerRef.current);
+          tapTimerRef.current = null;
+        }
+        lastTapRef.current = null;
+        if (gesturesRef.current.enabled && gesturesRef.current.pinchZoom && distance > 10) {
+          pinchRef.current = {
+            startDistance: distance,
+            startFont: prefsRef.current.fontSize,
+            lastRatio: 1,
+            anchorCfi: cfiRef.current,
+            appliedFont: prefsRef.current.fontSize,
+            liveChanged: false,
+            pendingFont: null,
+            rafId: null,
+          };
+        }
       }
       return;
     }
@@ -1023,19 +1069,44 @@ export function EpubReader({
     }
   }, []);
 
-  const handleContentTouchMove = useCallback((event: TouchEvent) => {
-    const touches = event.touches;
-    const pinch = pinchRef.current;
-    if (!pinch || touches.length < 2) return;
-    // Impede que a pinça seja interpretada como zoom da página pelo Safari.
-    if (event.cancelable) event.preventDefault();
-    if (!gesturesRef.current.enabled || !gesturesRef.current.pinchZoom) return;
-    const dx = touches[0].clientX - touches[1].clientX;
-    const dy = touches[0].clientY - touches[1].clientY;
-    const distance = Math.hypot(dx, dy);
-    if (pinch.startDistance <= 0) return;
-    pinch.lastRatio = distance / pinch.startDistance;
-  }, []);
+  const handleContentTouchMove = useCallback(
+    (event: TouchEvent) => {
+      const touches = event.touches;
+      const pinch = pinchRef.current;
+      if (!pinch || touches.length < 2) return;
+      // Impede que a pinça seja interpretada como zoom da página pelo Safari.
+      if (event.cancelable) event.preventDefault();
+      if (!gesturesRef.current.enabled || !gesturesRef.current.pinchZoom) return;
+      const dx = touches[0].clientX - touches[1].clientX;
+      const dy = touches[0].clientY - touches[1].clientY;
+      const distance = Math.hypot(dx, dy);
+      if (pinch.startDistance <= 0) return;
+      pinch.lastRatio = distance / pinch.startDistance;
+      pinch.pendingFont = pinchFontFor(pinch.startFont, pinch.lastRatio);
+      if (pinch.rafId !== null) return;
+      pinch.rafId = window.requestAnimationFrame(() => {
+        const current = pinchRef.current;
+        if (!current || current !== pinch) return;
+        current.rafId = null;
+        const nextFont = current.pendingFont;
+        current.pendingFont = null;
+        if (nextFont === null || nextFont === current.appliedFont) return;
+        if (!gesturesRef.current.enabled || !gesturesRef.current.pinchZoom) return;
+        current.appliedFont = nextFont;
+        current.liveChanged = true;
+        // Prévia ao vivo: reflui o texto durante a pinça sem gravar preferências
+        // a cada passo; o valor final é confirmado ao soltar os dedos.
+        pushCssToContents(
+          resolveEpubPreferences({
+            ...prefsRef.current,
+            fontSize: nextFont,
+            preserveOriginal: false,
+          }),
+        );
+      });
+    },
+    [pushCssToContents],
+  );
 
   const handleContentTouchEnd = useCallback(
     (event: TouchEvent) => {
@@ -1044,18 +1115,24 @@ export function EpubReader({
         // Enquanto houver pelo menos dois dedos na tela, a pinça continua.
         if (event.touches.length >= 2) return;
         pinchRef.current = null;
+        if (pinch.rafId !== null) {
+          window.cancelAnimationFrame(pinch.rafId);
+          pinch.rafId = null;
+        }
         ignoreClickUntilRef.current = performance.now() + 500;
         touchStartRef.current = null;
-        if (Math.abs(pinch.lastRatio - 1) > 0.04 && gesturesRef.current.enabled && gesturesRef.current.pinchZoom) {
-          const nextFont = clamp(
-            Math.round((pinch.startFont * pinch.lastRatio) / FONT_SIZES.step) * FONT_SIZES.step,
-            FONT_SIZES.min,
-            FONT_SIZES.max,
-          );
-          if (nextFont !== prefsRef.current.fontSize) {
-            applyPreferences({ fontSize: nextFont, preserveOriginal: false });
-          }
-        }        return;
+        const enabled = gesturesRef.current.enabled && gesturesRef.current.pinchZoom;
+        const nextFont = pinchFontFor(pinch.startFont, pinch.lastRatio);
+        if (enabled && nextFont !== pinch.startFont) {
+          // Confirma o tamanho final e volta à posição de leitura do início da pinça.
+          if (pinch.anchorCfi) cfiRef.current = pinch.anchorCfi;
+          applyPreferences({ fontSize: nextFont, preserveOriginal: false });
+        } else if (pinch.liveChanged) {
+          // A pinça voltou ao tamanho inicial (ou foi desativada): restaura o CSS salvo.
+          if (pinch.anchorCfi) cfiRef.current = pinch.anchorCfi;
+          pushCssToContents(prefsRef.current);
+        }
+        return;
       }
 
       const start = touchStartRef.current;
@@ -1119,6 +1196,16 @@ export function EpubReader({
     [applyPreferences, performTap, turnPage],
   );
 
+  const handleContentTouchCancel = useCallback(() => {
+    const pinch = pinchRef.current;
+    if (pinch) {
+      if (pinch.rafId !== null) window.cancelAnimationFrame(pinch.rafId);
+      if (pinch.liveChanged) pushCssToContents(prefsRef.current);
+    }
+    pinchRef.current = null;
+    touchStartRef.current = null;
+  }, [pushCssToContents]);
+
   const handleSelected = useCallback((cfiRange: string, contents: Contents) => {
     try {
       const win = contentWindow(contents);
@@ -1138,6 +1225,7 @@ export function EpubReader({
     touchStart: handleContentTouchStart,
     touchMove: handleContentTouchMove,
     touchEnd: handleContentTouchEnd,
+    touchCancel: handleContentTouchCancel,
     selected: handleSelected,
   };
 

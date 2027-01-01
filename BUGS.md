@@ -98,6 +98,14 @@ Registro dos defeitos reais observados durante o desenvolvimento, com causa e co
 - **Arquivo:** `src/hooks/useCoverUrls.ts`.
 - **Verificação:** novo E2E de backup estendido (apagar tudo → restaurar → reabrir) passou em Chromium e WebKit sem erro de console; o E2E de backup existente também passou.
 
+## 15. Nome do marcador podia ser sobrescrito ao abrir o painel ou quando a posição mudava
+- **Sintoma:** no E2E em WebKit, preencher o nome do marcador e salvar podia resultar no rótulo padrão ("Página 1") ou no rótulo padrão concatenado com o texto digitado ("Capítulo 1 — A Biblioteca EscondidaAntes do backup"); com o painel aberto, uma atualização de posição do livro apagava o que estava sendo digitado. O foco automático do painel também podia roubar o foco de um campo já focado.
+- **Causa:** `ReaderNotesSheet` inicializava o formulário em um `useEffect` dependente de `currentLabel`; o efeito rodava depois da primeira pintura e novamente a cada mudança de posição, sobrescrevendo o valor controlado do campo. Além disso, `Sheet` focava o primeiro elemento focável 40 ms após abrir, mesmo se o usuário já tivesse focado outro campo.
+- **Correção:** o estado do formulário passou a ser ajustado durante a renderização na transição de painel fechado → aberto (antes da primeira pintura), e mudanças de posição com o painel aberto não resetam mais o nome digitado; o foco automático do `Sheet` só é aplicado se o foco ainda não estiver dentro do painel.
+- **Arquivos:** `src/features/reader/ReaderNotesSheet.tsx`, `src/components/Sheet.tsx`.
+- **Verificação:** E2E de backup estendido e de recursos avançados aprovados em WebKit após a correção; a suíte completa (6 testes em cada navegador) também passou.
+- **Extra relacionado:** a pinça do EPUB passou a atualizar o tamanho do texto ao vivo durante o gesto (reflow contínuo com `requestAnimationFrame`, prévia sem gravar preferências a cada passo, confirmação/reancoragem ao soltar, descarte em `touchcancel`), coberta por `e2e/epubPinch.spec.ts`. Não é um bug, mas faz parte da mesma rodada de correções de interação.
+
 ---
 
 ## Observações que não são bugs do aplicativo

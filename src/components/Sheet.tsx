@@ -33,6 +33,9 @@ export function Sheet({
     const focusTimer = window.setTimeout(() => {
       const panel = panelRef.current;
       if (!panel) return;
+      // Se o usuário (ou um teste) já focou um campo do painel, não rouba o foco.
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active !== panel && panel.contains(active)) return;
       const first = panel.querySelector<HTMLElement>(FOCUSABLE);
       (first ?? panel).focus({ preventScroll: true });
     }, 40);

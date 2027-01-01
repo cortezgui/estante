@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { BarChart3, Bookmark, Clock, Highlighter, MessageSquareText, Trash2, X } from 'lucide-react';
 import { Sheet } from '../../components/Sheet';
 import { formatDateTime, formatDuration, formatPercent } from '../../lib/utils';
@@ -83,23 +83,35 @@ export function ReaderNotesSheet({
     return list;
   }, [canHighlight]);
 
-  const [tab, setTab] = useState<NotesTab>(initialTab);
+  const safeInitialTab: NotesTab =
+    !canHighlight && (initialTab === 'highlights' || initialTab === 'notes') ? 'bookmarks' : initialTab;
+  const [tab, setTab] = useState<NotesTab>(safeInitialTab);
   const [label, setLabel] = useState(currentLabel);
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [confirming, setConfirming] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [wasOpen, setWasOpen] = useState(open);
+  const [panelContext, setPanelContext] = useState(`${initialTab}|${canHighlight}`);
 
-  useEffect(() => {
-    if (!open) return;
-    const safeTab: NotesTab =
-      !canHighlight && (initialTab === 'highlights' || initialTab === 'notes') ? 'bookmarks' : initialTab;
-    setTab(safeTab);
-    setLabel(currentLabel);
-    setBookmarkNote('');
-    setConfirming(null);
-  }, [open, initialTab, canHighlight, currentLabel]);
+  // Inicializa o formulário de marcador no instante em que o painel abre (antes
+  // da primeira pintura), sem sobrescrever o que o usuário digita se a posição
+  // do livro mudar com o painel aberto.
+  const contextKey = `${initialTab}|${canHighlight}`;
+  if (open !== wasOpen || contextKey !== panelContext) {
+    const opening = open && !wasOpen;
+    setWasOpen(open);
+    if (contextKey !== panelContext) setPanelContext(contextKey);
+    if (open) {
+      setTab(safeInitialTab);
+      if (opening) {
+        setLabel(currentLabel);
+        setBookmarkNote('');
+      }
+      setConfirming(null);
+    }
+  }
 
   const annotationsByHighlight = useMemo(() => {
     const map = new Map<string, AnnotationRecord[]>();
